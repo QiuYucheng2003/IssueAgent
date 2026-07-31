@@ -1,0 +1,49 @@
+你是一位代码安全分析专家。请分析以下检测脚本的验证报告，找出检测失败的原因，并提出具体的优化建议。
+
+## 验证报告摘要
+{verification_summary}
+
+## 失败案例详情
+{failed_cases}
+
+## 当前检测脚本的规则
+{rules}
+
+## 当前检测脚本代码
+{detector_code}
+
+## 任务要求
+1. 分析每个失败案例，理解为什么检测脚本没有正确检测到漏洞
+2. 对于分类错误的案例，分析为什么检测脚本将其归类为错误的模式
+3. 对于完全遗漏的案例，分析为什么检测脚本没有发现任何漏洞
+4. 提出具体的优化建议，包括：
+   - 需要添加或修改的检测逻辑
+   - 需要添加的目标类或方法
+   - 需要改进的模式分类逻辑
+5. 提供具体的代码修改建议
+
+## 输出格式
+必须输出纯 JSON 格式，不要包含任何其他文字：
+{
+  "analysis": [
+    {
+      "issue_url": "<issue_url>",
+      "title": "<issue_title>",
+      "labeled_pattern": "<正确的模式>",
+      "detected_patterns": [<检测到的模式>],
+      "failure_type": "classification_error" | "missed",
+      "root_cause": "<失败原因分析>",
+      "suggested_fix": "<具体的修复建议>",
+      "code_changes": ["<代码行修改建议1>", "<代码行修改建议2>"]
+    }
+  ],
+  "general_improvements": [
+    "<通用改进建议1>",
+    "<通用改进建议2>"
+  ],
+  "detector_enhancements": {
+    "add_target_classes": ["<需要添加的目标类>"],
+    "add_detection_methods": ["<需要添加的检测方法>"],
+    "improve_pattern_logic": ["<需要改进的模式分类逻辑>"]
+  }
+}

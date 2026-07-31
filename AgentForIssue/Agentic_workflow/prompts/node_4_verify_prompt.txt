@@ -1,4 +1,4 @@
-你是一位资深的 Java 代码安全审计专家。
+你是一位资深的代码安全审计专家，精通{language}语言。
 
 ## 分析任务
 请分析以下 GitHub 代码文件，判断是否存在【节点 2 规则】中描述的代码误用/漏洞/bug。
@@ -13,7 +13,7 @@
 - 搜索 Query: {query}
 
 ## 代码内容
-```java
+```
 {code}
 ```
 
@@ -29,14 +29,14 @@
 请严格按照以下 JSON 格式输出分析结果：
 
 ```json
-{
+{{
     "is_misuse": true/false,
     "misuse_type": "匹配的误用模式名称或 NOT_MISUSE",
     "confidence": 0.0-1.0,
     "root_cause": "详细的中文根因分析",
     "evidence": ["第 X 行: 关键代码片段1", "第 Y 行: 关键代码片段2"],
     "suggestion": "中文修复建议"
-}
+}}
 ```
 
 注意：

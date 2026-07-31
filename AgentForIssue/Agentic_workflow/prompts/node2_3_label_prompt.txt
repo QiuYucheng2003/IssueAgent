@@ -1,0 +1,34 @@
+你是一位代码安全分析专家。请根据以下漏洞规则，为每个 GitHub issue 打上最合适的 misuse_pattern_name 标签。
+
+## 漏洞规则列表
+{rules_json}
+
+## Issue 列表
+{issues_json}
+
+## 任务要求
+1. 分析每个 issue 的标题和描述，理解其涉及的漏洞类型
+2. 选择最匹配的 misuse_pattern_name
+3. 如果没有匹配的模式，标记为 "UNKNOWN"
+4. 提供打标签的理由（evidence）
+5. 提供置信度（0-1）
+
+## 输出格式
+必须输出纯 JSON 格式，不要包含任何其他文字：
+[
+  {
+    "url": "<issue_url>",
+    "labeled_pattern": "<misuse_pattern_name or UNKNOWN>",
+    "confidence": 0.95,
+    "evidence": "<打标签的理由，简要说明为什么匹配这个模式>"
+  }
+]
+
+## 打标签指南
+- **ThreadLocal_Not_Cleaned_In_Finally**: ThreadLocal 在使用后没有在 finally 块中调用 remove() 清理
+- **Mutable_NonThreadSafe_Object_In_ThreadLocal**: 在 ThreadLocal 中存储了可变的非线程安全对象
+- **Self_Referential_ThreadLocal_Leak**: ThreadLocal 的值持有对包含它的对象的引用，形成循环引用导致内存泄漏
+- **ThreadLocal_With_Lambda_ClassLoader_Leak**: 使用 ThreadLocal.withInitial() 配合 lambda 表达式或方法引用，导致 ClassLoader 泄漏
+- **ThreadLocal_Context_Not_Propagated_To_Async**: ThreadLocal 上下文没有正确传播到异步任务中
+
+请仔细分析每个 issue，做出最准确的判断。

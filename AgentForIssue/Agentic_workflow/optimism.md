@@ -65,54 +65,47 @@ prompts/
 - 减少格式错误（JSON 解析失败）
 - 提高分析准确性
 
+### 实施总结
+
+**已完成工作：**
+1. 将所有节点的硬编码 prompt 抽取为独立 `.txt` 文件
+2. 在 [nodes.py](file:///Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/nodes.py#L20-L25) 中实现 `_load_prompt()` 函数，支持从文件加载 prompt，文件不存在时回退到硬编码版本
+3. 各节点均已接入文件化 prompt
+
+**遇到的困难：**
+- [node_4_verify_prompt.txt](file:///Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/prompts/node_4_verify_prompt.txt) 中的 JSON 示例块包含字面量大括号 `{` 和 `}`
+- 当调用 `str.format()` 时，Python 将这些大括号解释为格式占位符，导致 `KeyError('\n    "is_misuse"')`
+
+**解决方案：**
+1. 将 prompt 模板中 JSON 示例块的大括号转义为双大括号 `{{` 和 `}}`
+2. 优化 [_parse_json_from_llm](file:///Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/nodes.py#L309-L326) 函数，添加 try/except 保护，增强 JSON 解析容错能力
+3. 节点 4 的 JSON 解析逻辑改用 `_parse_json_from_llm` 函数，提高对 LLM 响应格式的鲁棒性
+
+**关键经验：**
+- 使用 `str.format()` 时，模板中所有字面量大括号必须转义为 `{{` 和 `}}`
+- LLM 返回的 JSON 格式不可靠，需要多层解析保护（先尝试直接解析，再尝试正则提取后解析）
+
+**风险审计：**
+- 已检查 node_0、node_1、node_2、node_3 的 prompt 文件，均无字面量 JSON 大括号问题，仅 node_4 存在此问题
+
 ---
 
-## 阶段二：RAG 增强
+## 阶段二：RAG 增强（已废弃）
 
-### 适用节点
+> **状态**: 已废弃。经过分析，RAG在节点2和节点4中应用效果有限，且增加了系统复杂度和token消耗。节点2采用Map-Reduce分批总结更有效，节点4采用纯规则验证更简洁可靠。
+
+### 原适用节点
 节点 2（模式提炼）、节点 4（代码验证）
 
-### 目标
+### 原目标
 利用知识库提高分析精度，减少幻觉，增强上下文理解
 
-### 具体实施方案
+### 废弃原因
+1. **节点2**：RAG检索的案例片段有限，不如全量Map-Reduce分析效果好
+2. **节点4**：缺陷规则已完整提供给LLM，RAG检索的规则是冗余的；历史issue案例与待验证代码场景差异大，相关性有限
 
-#### 1. 节点 2 RAG 增强
-- **构建知识库**：将节点 1 的漏洞案例 + 学术文献向量化存储
-- **检索**：分析时检索与当前研究课题最相关的案例
-- **重排**：按相关性排序后喂给 LLM
-- **效果**：模式归纳更准确，减少遗漏
-
-#### 2. 节点 4 RAG 增强
-- **构建知识库**：将节点 2 的规则 + 已知漏洞模式向量化存储
-- **检索**：验证时检索相似漏洞案例作为参考
-- **效果**：提高误报过滤能力，减少漏报
-
-### 文件结构
-```
-rag/
-├── chunker.py        # 文档分片（按段落/语义切分）
-├── vectorizer.py     # 向量化（使用 sentence-transformers）
-├── retriever.py      # 召回 + 重排（FAISS + Cross-Encoder）
-├── knowledge_store/  # 向量数据库目录
-└── __init__.py
-```
-
-### 需要修改的文件
-- `nodes.py`：节点 2 和节点 4 增加 RAG 检索逻辑
-
-### 实施步骤
-1. 安装依赖：`faiss-cpu`, `sentence-transformers`, `rank_bm25`
-2. 实现 `chunker.py`：文档分片逻辑
-3. 实现 `vectorizer.py`：向量化和向量存储
-4. 实现 `retriever.py`：召回和重排
-5. 修改节点 2：分析前先检索相关案例
-6. 修改节点 4：验证前先检索相似漏洞
-
-### 预期效果
-- 模式归纳更准确（参考历史案例）
-- 减少遗漏（检索相关但未注意到的案例）
-- 提高误报过滤能力（对比已知漏洞模式）
+### 保留的RAG模块
+`rag/` 目录及其依赖仍保留，以备未来可能在节点1或节点3中用于语义去重。
 
 ---
 

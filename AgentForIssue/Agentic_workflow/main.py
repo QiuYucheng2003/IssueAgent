@@ -14,35 +14,49 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # 导入 LangGraph 工作流构建函数
-from Agentic_workflow.workflow import build_workflow, build_workflow_direct_queries
+from Agentic_workflow.workflow import build_workflow, build_workflow_direct_queries, build_workflow_with_detector, build_workflow_with_detector_direct_queries
 
 def run_complete_workflow(args):
     use_direct_queries = args.query is not None and len(args.query) > 0
 
+    print(f"\n{'='*60}")
+    print(f"请选择工作流模式:")
+    print(f"{'='*60}")
+    print(f"  1. 标准工作流（节点 0→1→2→3→4）")
+    print(f"  2. 包含检测器生成的工作流（节点 0→1→2→2_1→2_2→3→4）")
+    print(f"{'='*60}")
+    
+    while True:
+        workflow_choice = input("请输入 1 或 2: ").strip()
+        if workflow_choice in ["1", "2"]:
+            break
+        print("请输入有效的选项（1 或 2）")
+
+    use_detector = workflow_choice == "2"
+
     if use_direct_queries:
-        workflow = build_workflow_direct_queries(queries=args.query, topic=args.topic)
-        initial_state = {
-            "topic": args.topic,
-            "language": args.language,
-            "queries": args.query,
-            "node_0_result": {},
-            "node_1_result": {},
-            "node_2_result": {},
-            "node_3_result": {},
-            "node_4_result": {},
-        }
+        if use_detector:
+            workflow = build_workflow_with_detector_direct_queries(queries=args.query, topic=args.topic)
+        else:
+            workflow = build_workflow_direct_queries(queries=args.query, topic=args.topic)
     else:
-        workflow = build_workflow()
-        initial_state = {
-            "topic": args.topic,
-            "language": args.language,
-            "queries": [],
-            "node_0_result": {},
-            "node_1_result": {},
-            "node_2_result": {},
-            "node_3_result": {},
-            "node_4_result": {},
-        }
+        if use_detector:
+            workflow = build_workflow_with_detector()
+        else:
+            workflow = build_workflow()
+
+    initial_state = {
+        "topic": args.topic,
+        "language": args.language,
+        "queries": args.query if use_direct_queries else [],
+        "node_0_result": {},
+        "node_1_result": {},
+        "node_2_result": {},
+        "node2_1_result": {},
+        "node2_2_result": {},
+        "node_3_result": {},
+        "node_4_result": {},
+    }
 
     app = workflow.compile()
 
@@ -70,6 +84,27 @@ def run_complete_workflow(args):
             print(f"   - 执行状态: {'✅ 成功' if two_result.get('success') else '❌ 失败'}")
             if two_result.get("error"):
                 print(f"   - 错误信息: {two_result['error']}")
+
+        if use_detector:
+            node2_1_result = final_state.get("node2_1_result", {})
+            if node2_1_result:
+                print(f"\n📊 节点 2_1 结果:")
+                print(f"   - 执行状态: {'✅ 成功' if node2_1_result.get('success') else '❌ 失败'}")
+                if node2_1_result.get("success"):
+                    print(f"   - 规则数量: {node2_1_result.get('rules_count', 0)}")
+                    print(f"   - 检测脚本: {node2_1_result.get('detector_file', '')}")
+                if node2_1_result.get("error"):
+                    print(f"   - 错误信息: {node2_1_result['error']}")
+
+            node2_2_result = final_state.get("node2_2_result", {})
+            if node2_2_result:
+                print(f"\n📊 节点 2_2 结果:")
+                print(f"   - 执行状态: {'✅ 成功' if node2_2_result.get('success') else '❌ 失败'}")
+                if node2_2_result.get("success"):
+                    print(f"   - 发现漏洞数: {node2_2_result.get('findings_count', 0)}")
+                    print(f"   - 结果文件: {node2_2_result.get('results_file', '')}")
+                if node2_2_result.get("error"):
+                    print(f"   - 错误信息: {node2_2_result['error']}")
 
         three_result = final_state.get("node_3_result", {})
         if three_result:
@@ -99,7 +134,7 @@ def run_complete_workflow(args):
 
 
 def run_single_node(node_choice, args):
-    from Agentic_workflow.nodes import run_node_0, run_node_1, run_node_2, run_node_3, run_node_4
+    from Agentic_workflow.nodes import run_node_0, run_node_1, run_node_2, run_node_3, run_node_4, run_node2_1, run_node2_2, run_node2_3
     from Agentic_workflow.workflow import NODE_CONFIG
 
     if node_choice == 0:
@@ -128,6 +163,26 @@ def run_single_node(node_choice, args):
         result = run_node_2()
         print(f"\n📊 节点 2 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+    elif node_choice == 5:
+        print(f"\n🚀 单独运行节点 2_1...")
+        result = run_node2_1(language=args.language)
+        print(f"\n📊 节点 2_1 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success"):
+            print(f"   - 规则数量: {result.get('rules_count', 0)}")
+            print(f"   - 检测脚本: {result.get('detector_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 6:
+        print(f"\n🚀 单独运行节点 2_2...")
+        result = run_node2_2(language=args.language)
+        print(f"\n📊 节点 2_2 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success"):
+            print(f"   - 发现漏洞数: {result.get('findings_count', 0)}")
+            print(f"   - 结果文件: {result.get('results_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
     elif node_choice == 3:
         print(f"\n🚀 单独运行节点 3...")
         result = run_node_3(language=args.language, **NODE_CONFIG["node_3"])
@@ -137,12 +192,24 @@ def run_single_node(node_choice, args):
                 print(f"   - 发现候选数: {result.get('candidates_count', 0)}")
     elif node_choice == 4:
         print(f"\n🚀 单独运行节点 4...")
-        result = run_node_4(**NODE_CONFIG["node_4"])
+        result = run_node_4(language=args.language, **NODE_CONFIG["node_4"])
         print(f"\n📊 节点 4 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
         if result.get("success"):
             print(f"   - 验证候选数: {result.get('verified_count', 0)}")
             print(f"   - 确认误用数: {result.get('misuse_count', 0)}")
+    elif node_choice == 7:
+        print(f"\n🚀 单独运行节点 2_3...")
+        result = run_node2_3(language=args.language)
+        print(f"\n📊 节点 2_3 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success"):
+            print(f"   - 正确覆盖率: {result.get('correct_coverage_rate', 0)*100:.2f}%")
+            print(f"   - 任何检测覆盖率: {result.get('any_coverage_rate', 0)*100:.2f}%")
+            print(f"   - 优化后脚本: {result.get('optimized_detector_file', '')}")
+            print(f"   - 验证报告: {result.get('verification_report', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
 
     print(f"\n{'='*60}")
     print(f"🎉 单独节点执行完成！")
@@ -155,10 +222,12 @@ def main():
     parser.add_argument(
         "--topic",
         default="ThreadLocal misuse in Java thread pools",
+        # default="software security vulnerabilities and code misuse patterns",
         help="研究课题",
     )
 
     parser.add_argument(
+        # 使用标准语言名称，如 Java 、 Python 、 Go 、 JavaScript 、 C++ 、 Rust 等
         "--language",
         default="Java", 
         help="目标编程语言",
@@ -211,16 +280,19 @@ def main():
             print(f"  0. 节点 0 - 关键词泛化")
             print(f"  1. 节点 1 - 漏洞打捞")
             print(f"  2. 节点 2 - 模式提炼")
+            print(f"  5. 节点 2_1 - 生成检测脚本")
+            print(f"  6. 节点 2_2 - 执行检测脚本")
+            print(f"  7. 节点 2_3 - ReAct 循环优化")
             print(f"  3. 节点 3 - 零日搜索")
             print(f"  4. 节点 4 - 代码验证")
             print(f"{'='*60}")
             
             while True:
-                node_choice = input("请输入 0-4: ").strip()
-                if node_choice in ["0", "1", "2", "3", "4"]:
+                node_choice = input("请输入 0-7: ").strip()
+                if node_choice in ["0", "1", "2", "3", "4", "5", "6", "7"]:
                     node_choice = int(node_choice)
                     break
-                print("请输入有效的选项（0-4）")
+                print("请输入有效的选项（0-7）")
 
             run_single_node(node_choice, args)
 

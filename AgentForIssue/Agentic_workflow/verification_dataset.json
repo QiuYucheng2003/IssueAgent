@@ -1,0 +1,581 @@
+[
+  {
+    "issue_url": "https://github.com/StarRocks/starrocks/issues/76363",
+    "repository": "StarRocks/starrocks",
+    "title": "ConnectContext of finished queries leaks into query-deploy worker ThreadLocals (AllAtOnceExecutionSchedule.TracerContext)",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "AllAtOnceExecutionSchedule.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/StarRocks_starrocks/fe_fe-core_src_main_java_com_starrocks_qe_scheduler_dag_AllAtOnceExecutionSchedule.java",
+        "downloaded": true,
+        "searched_path": "fe/fe-core/src/main/java/com/starrocks/qe/scheduler/dag/AllAtOnceExecutionSchedule.java"
+      },
+      {
+        "original_path": "ConnectContext.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/StarRocks_starrocks/fe_fe-core_src_main_java_com_starrocks_qe_ConnectContext.java",
+        "downloaded": true,
+        "searched_path": "fe/fe-core/src/main/java/com/starrocks/qe/ConnectContext.java"
+      },
+      {
+        "original_path": "Tracers.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/StarRocks_starrocks/fe_fe-core_src_main_java_com_starrocks_common_profile_Tracers.java",
+        "downloaded": true,
+        "searched_path": "fe/fe-core/src/main/java/com/starrocks/common/profile/Tracers.java"
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 3
+  },
+  {
+    "issue_url": "https://github.com/NASA-PDS/portal-ds-view/pull/66",
+    "repository": "NASA-PDS/portal-ds-view",
+    "title": "Fix Tomcat ThreadLocal memory leak by replacing Http2SolrClient with HttpJdkSolrClient",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "PDS4Search.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/NASA-PDS_portal-ds-view/src_main_java_gov_nasa_pds_dsview_registry_PDS4Search.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/gov/nasa/pds/dsview/registry/PDS4Search.java"
+      },
+      {
+        "original_path": "PDS3Search.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/NASA-PDS_portal-ds-view/src_main_java_gov_nasa_pds_dsview_registry_PDS3Search.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/gov/nasa/pds/dsview/registry/PDS3Search.java"
+      },
+      {
+        "original_path": "PDS4SearchTest.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/NASA-PDS_portal-ds-view/src_test_java_gov_nasa_pds_dsview_registry_PDS4SearchTest.java",
+        "downloaded": true,
+        "searched_path": "src/test/java/gov/nasa/pds/dsview/registry/PDS4SearchTest.java"
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 3
+  },
+  {
+    "issue_url": "https://github.com/NASA-PDS/portal-ds-view/issues/65",
+    "repository": "NASA-PDS/portal-ds-view",
+    "title": "Tomcat ThreadLocal memory leak on undeploy caused by Http2SolrClient Jetty byte buffer pools",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "PDS4Search.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/NASA-PDS_portal-ds-view/src_main_java_gov_nasa_pds_dsview_registry_PDS4Search.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/gov/nasa/pds/dsview/registry/PDS4Search.java"
+      },
+      {
+        "original_path": "PDS3Search.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/NASA-PDS_portal-ds-view/src_main_java_gov_nasa_pds_dsview_registry_PDS3Search.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/gov/nasa/pds/dsview/registry/PDS3Search.java"
+      }
+    ],
+    "total_files_found": 2,
+    "files_downloaded": 2
+  },
+  {
+    "issue_url": "https://github.com/ArcadeData/arcadedb/pull/4526",
+    "repository": "ArcadeData/arcadedb",
+    "title": "fix: [timeseries] TimeSeriesMaintenanceScheduler leaks DatabaseContext ThreadLocal across databases",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "TimeSeriesMaintenanceScheduler.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/ArcadeData_arcadedb/engine_src_main_java_com_arcadedb_engine_timeseries_TimeSeriesMaintenanceScheduler.java",
+        "downloaded": true,
+        "searched_path": "engine/src/main/java/com/arcadedb/engine/timeseries/TimeSeriesMaintenanceScheduler.java"
+      },
+      {
+        "original_path": "TimeSeriesMaintenanceSchedulerContextLeakTest.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/ArcadeData_arcadedb/engine_src_test_java_com_arcadedb_engine_timeseries_TimeSeriesMaintenanceSchedulerContextLeakTest.java",
+        "downloaded": true,
+        "searched_path": "engine/src/test/java/com/arcadedb/engine/timeseries/TimeSeriesMaintenanceSchedulerContextLeakTest.java"
+      },
+      {
+        "original_path": "DatabaseContext.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 2
+  },
+  {
+    "issue_url": "https://github.com/martin1847/krpc/pull/5",
+    "repository": "martin1847/krpc",
+    "title": "refactor(server): migrate ServerContext to io.grpc.Context (VT-friendly)",
+    "labeled_pattern": "ThreadLocal_Context_Not_Propagated_To_Async",
+    "source_files": [
+      {
+        "original_path": "ServerContext.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "UnaryMethod.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "GrpcContextAuthIT.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 0
+  },
+  {
+    "issue_url": "https://github.com/inetsoft-technology/stylebi/pull/4084",
+    "repository": "inetsoft-technology/stylebi",
+    "title": "Bug #75496, fix intermittent Kryo \"unregistered class ID\" in swap deserialization",
+    "labeled_pattern": "Mutable_NonThreadSafe_Object_In_ThreadLocal",
+    "source_files": [
+      {
+        "original_path": "XSwapUtil.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/inetsoft-technology_stylebi/core_src_main_java_inetsoft_util_swap_XSwapUtil.java",
+        "downloaded": true,
+        "searched_path": "core/src/main/java/inetsoft/util/swap/XSwapUtil.java"
+      },
+      {
+        "original_path": "XObjectColumn.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/inetsoft-technology_stylebi/core_src_main_java_inetsoft_uql_table_XObjectColumn.java",
+        "downloaded": true,
+        "searched_path": "core/src/main/java/inetsoft/uql/table/XObjectColumn.java"
+      },
+      {
+        "original_path": "SelectionList.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/inetsoft-technology_stylebi/core_src_main_java_inetsoft_uql_viewsheet_SelectionList.java",
+        "downloaded": true,
+        "searched_path": "core/src/main/java/inetsoft/uql/viewsheet/SelectionList.java"
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 3
+  },
+  {
+    "issue_url": "https://github.com/camunda/camunda/pull/56261",
+    "repository": "camunda/camunda",
+    "title": "fix: resolve lazy CamundaAuthentication membership off the request thread",
+    "labeled_pattern": "ThreadLocal_Context_Not_Propagated_To_Async",
+    "source_files": [
+      {
+        "original_path": "CamundaAuthentication.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "PhysicalTenantContext.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/camunda_camunda/spring-utils_src_main_java_io_camunda_spring_utils_PhysicalTenantContext.java",
+        "downloaded": true,
+        "searched_path": "spring-utils/src/main/java/io/camunda/spring/utils/PhysicalTenantContext.java"
+      },
+      {
+        "original_path": "PhysicalTenantMembershipContextPropagator.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/camunda_camunda/authentication_src_main_java_io_camunda_authentication_service_PhysicalTenantMembershipContextPropagator.java",
+        "downloaded": true,
+        "searched_path": "authentication/src/main/java/io/camunda/authentication/service/PhysicalTenantMembershipContextPropagator.java"
+      },
+      {
+        "original_path": "MembershipResolutionContextPropagator.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "OidcOverrideBeansConfiguration.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/camunda_camunda/authentication_src_main_java_io_camunda_authentication_config_OidcOverrideBeansConfiguration.java",
+        "downloaded": true,
+        "searched_path": "authentication/src/main/java/io/camunda/authentication/config/OidcOverrideBeansConfiguration.java"
+      }
+    ],
+    "total_files_found": 7,
+    "files_downloaded": 3
+  },
+  {
+    "issue_url": "https://github.com/keycloak/keycloak/pull/49315",
+    "repository": "keycloak/keycloak",
+    "title": "fix: refining quarkus based session threadlocal management",
+    "labeled_pattern": "ThreadLocal_Context_Not_Propagated_To_Async",
+    "source_files": [
+      {
+        "original_path": "KeycloakSession.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/keycloak_keycloak/server-spi_src_main_java_org_keycloak_models_KeycloakSession.java",
+        "downloaded": true,
+        "searched_path": "server-spi/src/main/java/org/keycloak/models/KeycloakSession.java"
+      },
+      {
+        "original_path": "KeycloakBeanProducer.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/keycloak_keycloak/quarkus_runtime_src_main_java_org_keycloak_quarkus_runtime_integration_cdi_KeycloakBeanProducer.java",
+        "downloaded": true,
+        "searched_path": "quarkus/runtime/src/main/java/org/keycloak/quarkus/runtime/integration/cdi/KeycloakBeanProducer.java"
+      },
+      {
+        "original_path": "AsyncResponse.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "TransactionManagementHelper.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "KeycloakTransactionCommitterFilter.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 5,
+    "files_downloaded": 2
+  },
+  {
+    "issue_url": "https://github.com/apache/storm/issues/8810",
+    "repository": "apache/storm",
+    "title": "JCQueue: self-referential ThreadLocal inserters can leak JCQueue instances on long-lived/shared producer threads",
+    "labeled_pattern": "Self_Referential_ThreadLocal_Leak",
+    "source_files": [
+      {
+        "original_path": "JCQueue.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/apache_storm/storm-client_src_jvm_org_apache_storm_utils_JCQueue.java",
+        "downloaded": true,
+        "searched_path": "storm-client/src/jvm/org/apache/storm/utils/JCQueue.java"
+      },
+      {
+        "original_path": "BatchInserter.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "DynamicBatchInserter.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 1
+  },
+  {
+    "issue_url": "https://github.com/AndDev741/Beyou-backend-spring/pull/66",
+    "repository": "AndDev741/Beyou-backend-spring",
+    "title": "feat(agent): SSE streaming, tool events, persisted transcript (phase 4)",
+    "labeled_pattern": "ThreadLocal_Context_Not_Propagated_To_Async",
+    "source_files": [
+      {
+        "original_path": "AgentEvent.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/AndDev741_Beyou-backend-spring/src_main_java_beyou_beyouapp_backend_domain_aiAgent_dto_AgentEvent.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/beyou/beyouapp/backend/domain/aiAgent/dto/AgentEvent.java"
+      },
+      {
+        "original_path": "AgentToolDomains.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/AndDev741_Beyou-backend-spring/src_main_java_beyou_beyouapp_backend_domain_aiAgent_tools_AgentToolDomains.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/beyou/beyouapp/backend/domain/aiAgent/tools/AgentToolDomains.java"
+      },
+      {
+        "original_path": "MeteredToolCallback.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/AndDev741_Beyou-backend-spring/src_main_java_beyou_beyouapp_backend_domain_aiAgent_tools_MeteredToolCallback.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/beyou/beyouapp/backend/domain/aiAgent/tools/MeteredToolCallback.java"
+      },
+      {
+        "original_path": "ToolContext.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "AgentTurnBuilder.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/AndDev741_Beyou-backend-spring/src_main_java_beyou_beyouapp_backend_domain_aiAgent_AgentTurnBuilder.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/beyou/beyouapp/backend/domain/aiAgent/AgentTurnBuilder.java"
+      }
+    ],
+    "total_files_found": 7,
+    "files_downloaded": 4
+  },
+  {
+    "issue_url": "https://github.com/aldebogdanov/irij/pull/3",
+    "repository": "aldebogdanov/irij",
+    "title": "PR3: ScopedValue sessions, drop exception pools (JVM 25)",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "BytecodeSession.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/aldebogdanov_irij/src_main_java_dev_irij_compiler_BytecodeSession.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/dev/irij/compiler/BytecodeSession.java"
+      },
+      {
+        "original_path": "RuntimeSupport.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/aldebogdanov_irij/src_main_java_dev_irij_compiler_RuntimeSupport.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/dev/irij/compiler/RuntimeSupport.java"
+      },
+      {
+        "original_path": "PerformSignal.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "TailResume.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "EffectSystem.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 6,
+    "files_downloaded": 2
+  },
+  {
+    "issue_url": "https://github.com/apache/storm/pull/8812",
+    "repository": "apache/storm",
+    "title": "utils: use WeakReference in BatchInserter to fix ThreadLocal retention of JCQueue",
+    "labeled_pattern": "Self_Referential_ThreadLocal_Leak",
+    "source_files": [
+      {
+        "original_path": "BatchInserter.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "JCQueue.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 2,
+    "files_downloaded": 0
+  },
+  {
+    "issue_url": "https://github.com/openrewrite/rewrite/pull/8106",
+    "repository": "openrewrite/rewrite",
+    "title": "Reap orphaned rewrite-rpc node servers to bound the live count",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "RewriteRpcProcessManager.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/openrewrite_rewrite/rewrite-core_src_main_java_org_openrewrite_rpc_RewriteRpcProcessManager.java",
+        "downloaded": true,
+        "searched_path": "rewrite-core/src/main/java/org/openrewrite/rpc/RewriteRpcProcessManager.java"
+      },
+      {
+        "original_path": "RewriteRpc.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/openrewrite_rewrite/rewrite-core_src_main_java_org_openrewrite_rpc_RewriteRpc.java",
+        "downloaded": true,
+        "searched_path": "rewrite-core/src/main/java/org/openrewrite/rpc/RewriteRpc.java"
+      },
+      {
+        "original_path": "RewriteRpcProcess.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/openrewrite_rewrite/rewrite-core_src_main_java_org_openrewrite_rpc_RewriteRpcProcess.java",
+        "downloaded": true,
+        "searched_path": "rewrite-core/src/main/java/org/openrewrite/rpc/RewriteRpcProcess.java"
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 3
+  },
+  {
+    "issue_url": "https://github.com/dataquest-dev/DSpace/pull/1352",
+    "repository": "dataquest-dev/DSpace",
+    "title": "ZCU-DATA/fix: prevent orphaned items — abort leaked request Context (backport dc57ffded8/#852 to zcu-data)",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "WorkspaceItemRestRepository.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "DSpaceRequestContextFilter.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "CanManageMappingsFeature.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 3,
+    "files_downloaded": 0
+  },
+  {
+    "issue_url": "https://github.com/mybatis/mybatis-3/pull/3636",
+    "repository": "mybatis/mybatis-3",
+    "title": "Fix ErrorContext ThreadLocal memory leak in lazy loading",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "ErrorContext.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/mybatis_mybatis-3/src_main_java_org_apache_ibatis_executor_ErrorContext.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/org/apache/ibatis/executor/ErrorContext.java"
+      },
+      {
+        "original_path": "BaseExecutor.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/mybatis_mybatis-3/src_main_java_org_apache_ibatis_executor_BaseExecutor.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/org/apache/ibatis/executor/BaseExecutor.java"
+      },
+      {
+        "original_path": "JavassistProxyFactory.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/mybatis_mybatis-3/src_main_java_org_apache_ibatis_executor_loader_JavassistProxyFactory.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/org/apache/ibatis/executor/loader/JavassistProxyFactory.java"
+      },
+      {
+        "original_path": "CglibProxyFactory.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/mybatis_mybatis-3/src_main_java_org_apache_ibatis_executor_loader_CglibProxyFactory.java",
+        "downloaded": true,
+        "searched_path": "src/main/java/org/apache/ibatis/executor/loader/CglibProxyFactory.java"
+      },
+      {
+        "original_path": "AbstractEnhancedDeserializationProxy.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 6,
+    "files_downloaded": 4
+  },
+  {
+    "issue_url": "https://github.com/danlafeir/durable-executor/issues/6",
+    "repository": "danlafeir/durable-executor",
+    "title": "[bug] Nested @Durable during recovery reuses the parent execution id",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "DurableAspect.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 1,
+    "files_downloaded": 0
+  },
+  {
+    "issue_url": "https://github.com/apache/parquet-java/issues/3398",
+    "repository": "apache/parquet-java",
+    "title": "[Bug] Potential ClassLoader Leak: ThreadLocal.withInitial lambda in Binary.java pins ClassLoader causing Metaspace OOM",
+    "labeled_pattern": "ThreadLocal_With_Lambda_ClassLoader_Leak",
+    "source_files": [
+      {
+        "original_path": "Binary.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 1,
+    "files_downloaded": 0
+  },
+  {
+    "issue_url": "https://github.com/Engineering-Research-and-Development/dsp-true-connector/issues/270",
+    "repository": "Engineering-Research-and-Development/dsp-true-connector",
+    "title": "[TASK][MT4][T270] TenantContextHolder propagation for async and scheduled tasks",
+    "labeled_pattern": "ThreadLocal_Context_Not_Propagated_To_Async",
+    "source_files": [
+      {
+        "original_path": "tools/src/main/java/it/eng/tools/service/TenantContextHolder.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "tools/src/main/java/it/eng/tools/configuration/AsynchronousSpringEventsConfig.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/Engineering-Research-and-Development_dsp-true-connector/tools_src_main_java_it_eng_tools_configuration_AsynchronousSpringEventsConfig.java",
+        "downloaded": true
+      },
+      {
+        "original_path": "negotiation/src/main/java/it/eng/negotiation/configuration/NegotiationConfiguration.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/Engineering-Research-and-Development_dsp-true-connector/negotiation_src_main_java_it_eng_negotiation_configuration_NegotiationConfiguration.java",
+        "downloaded": true
+      },
+      {
+        "original_path": "data-transfer/src/main/java/it/eng/datatransfer/configuration/DataTransferConfiguration.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/Engineering-Research-and-Development_dsp-true-connector/data-transfer_src_main_java_it_eng_datatransfer_configuration_DataTransferConfiguration.java",
+        "downloaded": true
+      }
+    ],
+    "total_files_found": 4,
+    "files_downloaded": 3
+  },
+  {
+    "issue_url": "https://github.com/exeris-systems/exeris-spring-runtime/pull/32",
+    "repository": "exeris-systems/exeris-spring-runtime",
+    "title": "feat(scope): Phase 3B-α — request scope + structured concurrency (ADR-029)",
+    "labeled_pattern": "ThreadLocal_Context_Not_Propagated_To_Async",
+    "source_files": [
+      {
+        "original_path": "ExerisRequestScope.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/exeris-systems_exeris-spring-runtime/exeris-spring-runtime-web_src_main_java_eu_exeris_spring_runtime_web_scope_ExerisRequestScope.java",
+        "downloaded": true,
+        "searched_path": "exeris-spring-runtime-web/src/main/java/eu/exeris/spring/runtime/web/scope/ExerisRequestScope.java"
+      },
+      {
+        "original_path": "RequestScope.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/exeris-systems_exeris-spring-runtime/exeris-spring-runtime-web_src_main_java_eu_exeris_spring_runtime_web_scope_RequestScope.java",
+        "downloaded": true,
+        "searched_path": "exeris-spring-runtime-web/src/main/java/eu/exeris/spring/runtime/web/scope/RequestScope.java"
+      },
+      {
+        "original_path": "RequestScopeResolver.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/exeris-systems_exeris-spring-runtime/exeris-spring-runtime-web_src_main_java_eu_exeris_spring_runtime_web_scope_RequestScopeResolver.java",
+        "downloaded": true,
+        "searched_path": "exeris-spring-runtime-web/src/main/java/eu/exeris/spring/runtime/web/scope/RequestScopeResolver.java"
+      },
+      {
+        "original_path": "RequestScopeBinder.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/exeris-systems_exeris-spring-runtime/exeris-spring-runtime-web_src_main_java_eu_exeris_spring_runtime_web_scope_RequestScopeBinder.java",
+        "downloaded": true,
+        "searched_path": "exeris-spring-runtime-web/src/main/java/eu/exeris/spring/runtime/web/scope/RequestScopeBinder.java"
+      },
+      {
+        "original_path": "ExerisContextScopeProperties.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/exeris-systems_exeris-spring-runtime/exeris-spring-runtime-web_src_main_java_eu_exeris_spring_runtime_web_scope_ExerisContextScopeProperties.java",
+        "downloaded": true,
+        "searched_path": "exeris-spring-runtime-web/src/main/java/eu/exeris/spring/runtime/web/scope/ExerisContextScopeProperties.java"
+      }
+    ],
+    "total_files_found": 7,
+    "files_downloaded": 5
+  },
+  {
+    "issue_url": "https://github.com/eclipse-ee4j/jersey/pull/6088",
+    "repository": "eclipse-ee4j/jersey",
+    "title": "Fix memory leak (port to 3.1)",
+    "labeled_pattern": "ThreadLocal_Not_Cleaned_In_Finally",
+    "source_files": [
+      {
+        "original_path": "ComponentProviderConfigurator.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/eclipse-ee4j_jersey/core-server_src_main_java_org_glassfish_jersey_server_ComponentProviderConfigurator.java",
+        "downloaded": true,
+        "searched_path": "core-server/src/main/java/org/glassfish/jersey/server/ComponentProviderConfigurator.java"
+      },
+      {
+        "original_path": "Configurator.java",
+        "local_path": "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/source_code/eclipse-ee4j_jersey/core-common_src_main_java_org_glassfish_jersey_SslConfigurator.java",
+        "downloaded": true,
+        "searched_path": "core-common/src/main/java/org/glassfish/jersey/SslConfigurator.java"
+      },
+      {
+        "original_path": "BeanManager.java",
+        "local_path": "",
+        "downloaded": false
+      },
+      {
+        "original_path": "ThreadLocalBeanManagerProvider.java",
+        "local_path": "",
+        "downloaded": false
+      }
+    ],
+    "total_files_found": 4,
+    "files_downloaded": 2
+  }
+]

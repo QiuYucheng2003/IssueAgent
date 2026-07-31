@@ -1,0 +1,140 @@
+# ============================================================
+# Agentic Workflow 全局配置
+# 修改此文件即可调整所有节点的行为，无需修改代码
+# ============================================================
+
+llm:
+  model: "deepseek-v4-pro"
+  model_fallback: "deepseek-chat"
+  base_url: "https://api.deepseek.com/v1"
+  max_tokens: 16000
+  temperature: 0.7
+  api_key_env: "DEEPSEEK_API_KEY"
+  # 各节点专用 LLM 参数
+  node2_1_max_tokens: 16000        # Node2_1 生成检测脚本
+  node2_3_analyze_max_tokens: 12000  # Node2_3 失败分析
+  node2_3_optimize_max_tokens: 16000  # Node2_3 脚本优化
+  label_max_tokens: 16000          # Node2_3 issue 标注
+  search_max_tokens: 4000          # 搜索相关的 LLM 调用
+
+github:
+  token_env: "GITHUB_TOKEN"
+  api_base: "https://api.github.com"
+  # GitHub API 请求超时（秒）
+  request_timeout: 15
+  # GitHub API 速率限制等待（秒）
+  rate_limit_wait: 5
+  # PR 变更文件获取超时（秒）
+  pr_timeout: 300
+
+defaults:
+  language: "Java"
+  topic: "ThreadLocal misuse in Java thread pools"
+  # 默认 HTTP 请求超时（秒）
+  http_timeout: 10
+  # 运行时验证超时（秒）
+  runtime_validation_timeout: 30
+
+workflow:
+  node_0:
+    num_queries: 10
+
+  node_1:
+    max_cases: 50
+    issues_per_query: 10
+    sleep: 1.0
+
+  node_2:
+    batch_size: 5
+    sleep: 2.0
+    max_tokens: 16000
+    # Map-Reduce 分批阈值
+    batch_thresholds:
+      small: 100      # ≤100 条：直接分析
+      medium: 300     # 101-300 条：5 批
+      large: 800      # 301-800 条：10 批
+      huge: 20        # >800 条：20 批
+
+  node_3:
+    max_queries: 20
+    max_per_query: 20
+    max_candidates_to_judge: 20
+    min_stars: 100
+    min_forks: 10
+    context_lines: 45
+    llm_snippet_chars: 9000
+    sleep: 0.8
+
+  node_4:
+    max_candidates: 5
+    sleep: 2.0
+    max_code_chars: 8000
+
+  node2_1:
+    max_tokens: 16000
+    temperature: 0.7
+
+  node2_2:
+    sleep: 0.5
+
+  node_2_3:
+    max_iterations: 3
+    target_coverage: 0.80
+    runtime_validation_timeout: 30
+    regression_threshold: 0.01
+    rollback_enabled: true
+    dashboard_refresh: true
+
+# 语言与文件扩展名映射
+language_extensions:
+  Java: ".java"
+  Python: ".py"
+  JavaScript: ".js"
+  TypeScript: ".ts"
+  "C": ".c"
+  "C++": ".cpp"
+  Go: ".go"
+  Rust: ".rs"
+  Ruby: ".rb"
+  PHP: ".php"
+  Swift: ".swift"
+  Kotlin: ".kt"
+
+# tree-sitter 语言绑定
+tree_sitter_languages:
+  Java:
+    module: "tree_sitter_java"
+    lang_object: "tree_sitter_java"
+  Python:
+    module: "tree_sitter_python"
+    lang_object: "tree_sitter_python"
+  JavaScript:
+    module: "tree_sitter_javascript"
+    lang_object: "tree_sitter_javascript"
+  TypeScript:
+    module: "tree_sitter_typescript"
+    lang_object: "tree_sitter_typescript"
+  Go:
+    module: "tree_sitter_go"
+    lang_object: "tree_sitter_go"
+  Rust:
+    module: "tree_sitter_rust"
+    lang_object: "tree_sitter_rust"
+  Ruby:
+    module: "tree_sitter_ruby"
+    lang_object: "tree_sitter_ruby"
+  C:
+    module: "tree_sitter_c"
+    lang_object: "tree_sitter_c"
+  "C++":
+    module: "tree_sitter_cpp"
+    lang_object: "tree_sitter_cpp"
+  PHP:
+    module: "tree_sitter_php"
+    lang_object: "tree_sitter_php"
+  Swift:
+    module: "tree_sitter_swift"
+    lang_object: "tree_sitter_swift"
+  Kotlin:
+    module: "tree_sitter_kotlin"
+    lang_object: "tree_sitter_kotlin"
