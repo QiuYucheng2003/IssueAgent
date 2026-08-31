@@ -5,20 +5,16 @@
 
 llm:
   model: "deepseek-v4-pro"
-  model_fallback: "deepseek-chat"
+  model_fallback: "deepseek-v4-pro"
   base_url: "https://api.deepseek.com/v1"
+  api_key: "DEEPSEEK_API_KEY"
   max_tokens: 16000
   temperature: 0.7
-  api_key_env: "DEEPSEEK_API_KEY"
   # 各节点专用 LLM 参数
-  node2_1_max_tokens: 16000        # Node2_1 生成检测脚本
-  node2_3_analyze_max_tokens: 12000  # Node2_3 失败分析
-  node2_3_optimize_max_tokens: 16000  # Node2_3 脚本优化
-  label_max_tokens: 16000          # Node2_3 issue 标注
   search_max_tokens: 4000          # 搜索相关的 LLM 调用
 
 github:
-  token_env: "GITHUB_TOKEN"
+  token: "GITHUB_TOKEN"
   api_base: "https://api.github.com"
   # GitHub API 请求超时（秒）
   request_timeout: 15
@@ -29,61 +25,185 @@ github:
 
 defaults:
   language: "Java"
-  topic: "ThreadLocal misuse in Java thread pools"
+  topic: "JNI local/global reference leak in native methods"
   # 默认 HTTP 请求超时（秒）
   http_timeout: 10
-  # 运行时验证超时（秒）
-  runtime_validation_timeout: 30
 
 workflow:
+  # 主路径：Keyword_Node → Profile_Node → Issue_Node → IssueCode_Node → Commit_Node
+  #           → Fact_Node → Rule_Node → Search_Node → CandidateCode_Node → Verify_Node → Summary_Node
+  # Checker_Node / Detect_Node 根据规则生成并跑 tool/ 检测器，单独运行，不插入上述路径。
+
+  # ---------- Keyword_Node：关键词泛化 ----------
+  # 根据 topic 用 LLM 生成 GitHub 搜索关键词，写入 node_0_keywords.txt
   node_0:
+    # 目标关键词总数。文件里已有数量 ≥ 该值则跳过 LLM；不足则只补齐差额
     num_queries: 10
 
+  # ---------- Profile_Node：课题过滤画像（Topic Profile） ----------
+  # 为 Issue_Node 的 YES/NO 过滤生成结构化画像，缓存于 node_1_topic_profile.json
+  # 同一 topic 已有缓存时会跳过 LLM，直接复用
   node_1:
-    max_cases: 50
-    issues_per_query: 10
+    # 生成 Topic Profile 时的采样温度；0.0 = 更稳定、可复现
+    temperature: 0.0
+
+  # ---------- Issue_Node：漏洞打捞（GitHub 搜索 + LLM 过滤入库） ----------
+  # 按关键词检索 Issue/PR，LLM 判定 YES 后追加写入 node_2_result.json（JSONL）
+  node_2:
+    # 每个关键词本轮目标 YES 入库条数；凑满后立即换下一词（边搜边滤）
+    issues_per_query: 5
+    # 每个关键词最多送给 LLM 的「新候选」数（库中已有 URL 不计入）；达上限仍未凑满则换词
+    max_llm_candidates_per_query: 500
+    # 每次 GitHub/LLM 调用后的休眠秒数，用于限速、降低 429
+    sleep: 1.0
+    # Issue body 截断长度（字符）：入库字段与送入过滤 LLM 的描述共用该上限
+    body_max_chars: 3000
+    # true：Issue_Node 结束后自动跑 IssueCode_Node 源码下载；false：需稍后单独运行 IssueCode_Node
+    source_download: false
+
+  # ---------- IssueCode_Node：按 Issue 下载/补全源码 ----------
+  # 读 node_2_result.json，下载到 node_3_source_code/{行号}/
+  node_3:
+    # 每次下载请求间的休眠秒数
     sleep: 1.0
 
-  node_2:
+  # ---------- Commit_Node：从 Issue/PR 反查提交入库 ----------
+  # 读 node_2_result.json；每条 Issue/PR 产出一条记录（可含多 commit）
+  # 写入 node_4_commits.jsonl；源码落盘 node_4_source_code/{sha}/
+  node_4:
+    # 每次 GitHub/LLM 调用后的休眠秒数
+    sleep: 1.0
+    # 是否将完整 diff 存为 patch.diff
+    save_patch: true
+    # 送入 LLM 的 commit message 截断长度
+    message_max_chars: 4000
+
+  # ---------- Fact_Node / Rule_Node：case facts 与规则合成 ----------
+  # Fact_Node：Issue + 提交双证据生成 case facts（node_5_case_facts.jsonl）
+  # Rule_Node：从已有 case facts 合成规则（node_6_rules.json）；参数与 Fact_Node 共用
+  node_5:
+    # 【未接线】旧 Issue-only Map-Reduce 预留，现行 Fact_Node 逐条抽 fact，不读这三项
     batch_size: 5
     sleep: 2.0
-    max_tokens: 16000
-    # Map-Reduce 分批阈值
     batch_thresholds:
-      small: 100      # ≤100 条：直接分析
-      medium: 300     # 101-300 条：5 批
-      large: 800      # 301-800 条：10 批
-      huge: 20        # >800 条：20 批
+      small: 100
+      medium: 300
+      large: 800
+      huge: 20
+    # 规则合成 / 互斥检查时 LLM 的 max_tokens 上限（Rule_Node 共用）
+    max_tokens: 16000
+    # 以下均为 0 = 不截断 / 不限制数量（完整送入 LLM）
+    issue_body_max_chars: 0      # Issue/PR body 最大字符；0=不截断
+    patch_max_chars: 0           # patch.diff 最大字符；0=不截断
+    source_file_max_chars: 0     # 单个源码文件最大字符；0=不截断
+    max_source_files: 0          # 每个案例最多附带源码文件数（不含 patch）；0=全部
+    case_fact_max_tokens: 8000   # Stage1 单条 case_fact 的 LLM 输出上限
+    case_fact_retries: 2         # Stage1 解析失败时的额外重试次数（材料不变，完整再请求）
+    rule_synthesis_retries: 2    # Stage2 规则 JSON 解析失败/截断时的额外重试次数
+    rule_mutex_retries: 2        # Stage2.5 互斥检查空回复/解析失败时的额外重试次数
 
-  node_3:
+  node_6: {}
+
+  # ---------- Search_Node：按模式零日 Code Search ----------
+  # 读 node_6_rules.json（可用 rules_file 改回旧文件）。
+  # 每个 misuse pattern 内：每条 query（seeds + LLM 扩写）本轮最多 +1 条；
+  # 该模式全部 query 用完后进入下一模式。
+  # 追加写入 node_7_mode{N}_candidates.jsonl（可重跑加深）。
+  #
+  # 过滤设计原则：路径/仓名噪声跨课题通用；课题锚点/假亲缘/定义站由 Search_Node
+  # 根据 defaults.topic + language + node_6_rules.json 自动生成（node_7_topic_filters.json）。
+  # 换课题只需改 defaults.topic / defaults.language，不要在此写死 API 名。
+  node_7:
+    rules_file: node_6_rules.json
+    candidates_stem: node_7
+    # 每个模式最多使用的 query 条数（seeds + LLM 扩写去重后截断）
     max_queries: 20
-    max_per_query: 20
-    max_candidates_to_judge: 20
-    min_stars: 100
-    min_forks: 10
+    # LLM 在 seeds 之外最多扩写的 query 条数（0 = 只用 seeds，不调 LLM）；扩写也各计 1 条配额
+    llm_expand_queries: 5
+    # 单条 query 为找到「本轮第 1 条新候选」最多扫描的搜索结果数；找不到则换下一条 query
+    max_per_query: 100
+    # 截取代码片段时，命中行上下各保留的上下文行数
     context_lines: 45
-    llm_snippet_chars: 9000
+    # 每次成功保留候选 / API 调用后的休眠秒数
+    sleep: 0.8
+    # 仓库 stars 下限；低于则跳过（0 = 关闭）
+    min_stars: 50
+
+    # ---- 路径/仓名噪声（跨课题通用；默认不含 showcase/）----
+    path_exclude_substrings:
+      - "/example/"
+      - "/examples/"
+      - "/tutorial/"
+      - "/demo/"
+      - "/demos/"
+      - "/sample/"
+      - "/samples/"
+      - "/learning/"
+      - "/src/test/"
+      - "/src/tests/"
+      - "/jmh/"
+      - "/benchmark/"
+      - "/benchmarks/"
+    # 文件名后缀噪声（会与 language_extensions 组合，如 Test.java）
+    filename_exclude_suffixes:
+      - "Test"
+      - "Tests"
+      - "Demo"
+      - "Tutorial"
+    repo_exclude_substrings:
+      - "learning"
+      - "tutorial"
+      - "demo"
+      - "study-"
+      - "sourcecode"
+      - "jdk"
+
+  # ---------- CandidateCode_Node：候选源码下载 ----------
+  # 读 node_7_mode*_candidates.jsonl，下载到
+  # node_8_source_code/node_7_mode{N}_candidates/{行号}/
+  node_8:
+    # 每次下载请求后的休眠秒数
     sleep: 0.8
 
-  node_4:
-    max_candidates: 5
+  # ---------- Verify_Node：本地源码验证（读 node_8_source_code，LLM 确认误用）----------
+  # max_candidates: 0 = 验证全部候选；>0 = 只取前 N 条
+  # max_code_chars: 0 = 不截断，送完整源码；>0 = 仅截取前 N 字符
+  node_9:
+    max_candidates: 0
     sleep: 2.0
-    max_code_chars: 8000
+    max_code_chars: 0
 
-  node2_1:
+  # ---------- Summary_Node：读 Keyword_Node–Verify_Node 产物，写出 node_summary.md ----------
+  # 完整流程在 Verify_Node 之后自动跑；也可在 main 菜单选 12 单独跑。
+  node_summary:
+    temperature: 0.2
+    max_tokens: 8000
+
+  # ---------- Checker_Node：按规则生成 SootUp 检测器（单独跑，不插入 Search–Verify）----------
+  # 读 node_6_rules.json，覆盖写入仓库根目录 tool/src/main/java/tool/checkers/
+  # harness（Runner / JimpleUtil / Checker）手写，本节点不改。
+  # 写出后 mvn compile；失败则把报错回喂 LLM，最多 max_repair_rounds 轮。
+  node_10:
+    rules_file: node_6_rules.json
+    max_repair_rounds: 3
+    temperature: 0.0
     max_tokens: 16000
-    temperature: 0.7
+    # true：即使规则哈希未变、上次也全部生成成功，仍重新生成
+    force: false
 
-  node2_2:
-    sleep: 0.5
-
-  node_2_3:
-    max_iterations: 3
-    target_coverage: 0.80
-    runtime_validation_timeout: 30
-    regression_threshold: 0.01
-    rollback_enabled: true
-    dashboard_refresh: true
+  # ---------- Detect_Node：跑已生成的检测器（单独跑，不插入主路径，不调 LLM）----------
+  # mode: auto | file | project
+  #   file    — 单个 .java（缺依赖时 stub + javac）
+  #   project — Maven 工程目录 / target/classes / .jar / Jar/{owner}/{repo}/（目录里多个 jar 会全部加入 classpath）
+  #   auto    — .java 走 file，目录/.jar 走 project
+  # 候选仓库打 jar：python Agentic_workflow/fetch_candidate_jars.py
+  # 也可改 tool/detect.py 顶部的 TARGET，然后 python tool/detect.py
+  node_11:
+    mode: auto
+    target: "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/Jar/jdereg/java-util/java-util-4.110.0.jar"
+    output: findings.json
+    # 0 表示按模式默认：file=600s，project=1800s
+    timeout_seconds: 0
 
 # 语言与文件扩展名映射
 language_extensions:
@@ -100,41 +220,31 @@ language_extensions:
   Swift: ".swift"
   Kotlin: ".kt"
 
-# tree-sitter 语言绑定
-tree_sitter_languages:
+# 各语言标准库/运行时路径（Node 7 定义站过滤）。按 language 自动选用，与 topic 无关。
+language_stdlib_path_markers:
   Java:
-    module: "tree_sitter_java"
-    lang_object: "tree_sitter_java"
-  Python:
-    module: "tree_sitter_python"
-    lang_object: "tree_sitter_python"
-  JavaScript:
-    module: "tree_sitter_javascript"
-    lang_object: "tree_sitter_javascript"
-  TypeScript:
-    module: "tree_sitter_typescript"
-    lang_object: "tree_sitter_typescript"
-  Go:
-    module: "tree_sitter_go"
-    lang_object: "tree_sitter_go"
-  Rust:
-    module: "tree_sitter_rust"
-    lang_object: "tree_sitter_rust"
-  Ruby:
-    module: "tree_sitter_ruby"
-    lang_object: "tree_sitter_ruby"
-  C:
-    module: "tree_sitter_c"
-    lang_object: "tree_sitter_c"
+    - "/java/lang/"
+    - "/java/util/"
+    - "/java/util/concurrent/"
+    - "/jre/java/java/lang/"
+    - "/openjdk/"
+    - "/hotspot/"
+  "C":
+    - "/include/"
+    - "/usr/include/"
   "C++":
-    module: "tree_sitter_cpp"
-    lang_object: "tree_sitter_cpp"
-  PHP:
-    module: "tree_sitter_php"
-    lang_object: "tree_sitter_php"
-  Swift:
-    module: "tree_sitter_swift"
-    lang_object: "tree_sitter_swift"
+    - "/include/"
+    - "/usr/include/"
+  Python:
+    - "/Lib/"
+    - "/lib/python"
+  Go:
+    - "/src/"
+  Rust:
+    - "/library/"
+  JavaScript:
+    - "/node_modules/"
+  TypeScript:
+    - "/node_modules/"
   Kotlin:
-    module: "tree_sitter_kotlin"
-    lang_object: "tree_sitter_kotlin"
+    - "/kotlin/"

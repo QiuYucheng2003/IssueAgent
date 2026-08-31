@@ -45,6 +45,16 @@ def get_github_config() -> Dict[str, Any]:
     return load_config().get("github", {})
 
 
+def get_llm_api_key() -> str:
+    """从 config.yaml llm.api_key 读取 API Key"""
+    return str(get_llm_config().get("api_key", "")).strip()
+
+
+def get_github_token() -> str:
+    """从 config.yaml github.token 读取 GitHub Token"""
+    return str(get_github_config().get("token", "")).strip()
+
+
 def get_node_config(node_name: str) -> Dict[str, Any]:
     """获取指定节点的配置"""
     return load_config().get("workflow", {}).get(node_name, {})
@@ -60,9 +70,16 @@ def get_extension(language: str) -> str:
     return load_config().get("language_extensions", {}).get(language, f".{language.lower()}")
 
 
-def get_tree_sitter_config(language: str) -> Optional[Dict[str, str]]:
-    """根据语言获取 tree-sitter 配置"""
-    return load_config().get("tree_sitter_languages", {}).get(language)
+def get_language_stdlib_path_markers(language: str) -> list:
+    """
+    按语言取标准库路径标记（Node 7 定义站过滤用）。
+    这是语言能力表，不是课题列表；换 topic 不必改。
+    """
+    table = load_config().get("language_stdlib_path_markers") or {}
+    markers = table.get(language)
+    if not isinstance(markers, list):
+        return []
+    return [str(x).strip() for x in markers if str(x).strip()]
 
 
 def get_base_dir() -> str:
@@ -92,10 +109,6 @@ def get_node_llm_max_tokens(node_name: str, fallback: int = 16000) -> int:
     """获取指定节点的 LLM max_tokens 配置"""
     llm_cfg = get_llm_config()
     key_map = {
-        "node2_1": "node2_1_max_tokens",
-        "node2_3_analyze": "node2_3_analyze_max_tokens",
-        "node2_3_optimize": "node2_3_optimize_max_tokens",
-        "label": "label_max_tokens",
         "search": "search_max_tokens",
     }
     key = key_map.get(node_name)
@@ -139,31 +152,7 @@ def get_http_timeout() -> int:
     return get_default("http_timeout", 10)
 
 
-def get_runtime_validation_timeout() -> int:
-    """获取运行时验证超时"""
-    node23_cfg = get_node_config("node_2_3")
-    return node23_cfg.get("runtime_validation_timeout", get_default("runtime_validation_timeout", 30))
-
-
 def get_batch_thresholds() -> Dict[str, int]:
-    """获取 Map-Reduce 分批阈值"""
-    node2_cfg = get_node_config("node_2")
-    return node2_cfg.get("batch_thresholds", {"small": 100, "medium": 300, "large": 800, "huge": 20})
-
-
-def get_regression_threshold() -> float:
-    """获取回归阈值"""
-    node23_cfg = get_node_config("node_2_3")
-    return node23_cfg.get("regression_threshold", 0.01)
-
-
-def is_rollback_enabled() -> bool:
-    """是否启用回归保护回退"""
-    node23_cfg = get_node_config("node_2_3")
-    return node23_cfg.get("rollback_enabled", True)
-
-
-def is_dashboard_enabled() -> bool:
-    """是否启用进度仪表盘"""
-    node23_cfg = get_node_config("node_2_3")
-    return node23_cfg.get("dashboard_refresh", True)
+    """旧 Issue-only Map-Reduce 分批阈值；现行节点 5/6 未调用。"""
+    node5_cfg = get_node_config("node_5")
+    return node5_cfg.get("batch_thresholds", {"small": 100, "medium": 300, "large": 800, "huge": 20})

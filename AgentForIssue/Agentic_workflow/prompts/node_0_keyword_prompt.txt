@@ -4,12 +4,10 @@
 正在研究课题: '{topic}'。请帮我生成 {num_queries} 个最可能出现在 GitHub Issue 标题或描述中的英文搜索关键词（Query）。
 
 ## 要求
-1. 每个关键词必须是完整的 GitHub Issue Search 查询语句
-2. 关键词应包含具体的技术术语和错误描述
-3. 避免使用过于宽泛的关键词
-4. 优先使用以下搜索语法：
-   - 项目名称或框架名称
-   - 具体的错误类型（memory leak, null pointer, deadlock, race condition）
-   - 相关的类名或方法名
-   - 状态限定符（is:closed, is:issue, is:pull-request）
-5. 直接输出关键词列表，每行一个，不要包含任何多余的解释、序号或 Markdown 标记
+1. 每条是短检索短语（约 3–8 个词）：课题相关符号 + 现象。像开发者写在标题里的话，不要完整日志行
+2. 不要直接把课题句（如 "X misuse in …"）拿去当 query
+3. 不要带运行时 dump 指纹：数值上限、`max=`、pid/tid、Abort message、`(app bug)`、时间戳、十六进制地址
+4. 避免过于宽泛（不要单独一个 API/类型名）；同一批里不要近义改写同一条故障
+5. 同一批应互补：症状短语与「符号 + 失败模式」都要有
+6. **不要**写 GitHub 搜索限定符：`is:issue`、`is:pull-request`、`is:pr`、`is:closed`、`language:`、`state:`。这些由后续节点统一拼接
+7. 直接输出关键词列表，每行一个，不要包含任何多余的解释、序号或 Markdown 标记

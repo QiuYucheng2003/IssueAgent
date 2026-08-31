@@ -1,10 +1,10 @@
-ThreadLocal memory leak thread pool
-ThreadLocal not cleaned up in thread pool
-ThreadLocal reuse problem
-InheritableThreadLocal wrong value
-ThreadLocal value from previous task
-ThreadLocal causing OOM
-ThreadLocal pooling bug
-ThreadLocal not removed before returning to pool
-ThreadLocal stale data issue
-clean ThreadLocal after task
+JNI local reference table overflow
+JNI global reference leak on error path
+native crash due to local ref leak
+global reference leak from JNI_OnLoad
+JNI global reference table overflow
+NewGlobalRef leak missing DeleteGlobalRef
+JNI local reference leak in loop
+missing DeleteLocalRef after FindClass
+PushLocalFrame without PopLocalFrame leak
+EnsureLocalCapacity not called in JNI loop
