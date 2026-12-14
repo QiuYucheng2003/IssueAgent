@@ -1,0 +1,47 @@
+你是静态程序分析与软件安全专家。
+
+## 任务
+请只分析下面这一个真实缺陷案例。输入同时包含：
+1) Issue/PR 文本（可缺；缺则完全依据 commit message + patch + 源码）
+2) 对应修复 commit 的 patch.diff（优先证据）
+3) 该 commit 下已下载的相关源码文件
+
+请结合以上材料提取结构化事实。
+不要归纳跨案例模式，不要生成搜索 query，不要输出 Markdown。
+
+## 输入案例
+{case_material}
+
+## 输出要求
+只输出一个 JSON 对象，字段固定如下：
+
+```json
+{
+  "case_id": 1,
+  "repository": "",
+  "title": "",
+  "has_source_code": true,
+  "source_files_considered": [""],
+  "commit_sha": "",
+  "root_cause_summary": "中文一句话说明真实根因",
+  "bug_mechanism": "代码层面的错误机制",
+  "trigger_context": "在哪类运行时/调用上下文触发，例如线程池、请求线程、异步任务",
+  "bad_api_usage": ["可搜索的关键 API 或符号"],
+  "cleanup_or_propagation_expectation": "应该如何清理/传播/恢复",
+  "missing_or_wrong_behavior": "实际缺失或错误的行为",
+  "relevant_methods": ["方法名"],
+  "relevant_types": ["类/接口/框架类型"],
+  "fix_signal": "修复通常做了什么（优先依据 patch）",
+  "evidence": ["Issue / patch / 源码中的关键证据，含文件/行号/片段（如果有）"],
+  "confidence": 0.0
+}
+```
+
+注意：
+- 优先采信 patch.diff 中的改动来判断「错在哪 / 怎么修」。
+- Issue 文本用于理解触发场景与后果；若与 patch 冲突，以 patch 为准并在 evidence 中说明。
+- 若无 Issue 文本，以 commit message + patch + 源码为准，不要因为缺 Issue 就判无关。
+- 如果源码或 patch 缺失，has_source_code=false，并尽量基于已有文本提取（置信度应降低）。
+- 不要编造行号或 API。
+- bad_api_usage 优先使用 `Class.method` 或明确符号。
+- confidence 表示该 case_fact 是否准确反映该案例根因的信心。

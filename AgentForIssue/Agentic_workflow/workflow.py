@@ -14,7 +14,6 @@ from .nodes import (
     run_node_7,
     run_node_8,
     run_node_9,
-    run_node_summary,
     NODE_2_RESULT_FILE,
 )
 from config_loader import get_config
@@ -52,6 +51,8 @@ def _build_node_config_overrides() -> Dict[str, Dict[str, Any]]:
         "node_2",
         "node_3",
         "node_4",
+        "node_4_search",
+        "node_14",
         "node_5",
         "node_6",
         "node_7",
@@ -59,7 +60,6 @@ def _build_node_config_overrides() -> Dict[str, Dict[str, Any]]:
         "node_9",
         "node_10",
         "node_11",
-        "node_summary",
     ]:
         cfg = workflow_cfg.get(node_name, {})
         if cfg:
@@ -163,8 +163,12 @@ def node_6_step(state: ResearchState) -> Dict[str, Any]:
 
 
 def node_7_step(state: ResearchState) -> Dict[str, Any]:
+    kwargs = dict(NODE_CONFIG.get("node_7", {}) or {})
+    kwargs.pop("android_app", None)
+    kwargs.pop("jdk_local", None)
+    kwargs["search_scope"] = "best_match"
     result = run_node_7(
-        **NODE_CONFIG.get("node_7", {}),
+        **kwargs,
         language=state["language"],
         topic=state["topic"],
     )
@@ -172,25 +176,20 @@ def node_7_step(state: ResearchState) -> Dict[str, Any]:
 
 
 def node_8_step(state: ResearchState) -> Dict[str, Any]:
-    result = run_node_8(**NODE_CONFIG.get("node_8", {}))
+    kwargs = dict(NODE_CONFIG.get("node_8", {}) or {})
+    kwargs["search_scope"] = "best_match"
+    result = run_node_8(**kwargs)
     return {"node_8_result": result}
 
 
 def node_9_step(state: ResearchState) -> Dict[str, Any]:
+    kwargs = dict(NODE_CONFIG.get("node_9", {}) or {})
+    kwargs["search_scope"] = "best_match"
     result = run_node_9(
         language=state["language"],
-        **NODE_CONFIG.get("node_9", {}),
+        **kwargs,
     )
     return {"node_9_result": result}
-
-
-def node_summary_step(state: ResearchState) -> Dict[str, Any]:
-    result = run_node_summary(
-        topic=state.get("topic"),
-        language=state.get("language"),
-        **NODE_CONFIG.get("node_summary", {}),
-    )
-    return {"node_summary_result": result}
 
 
 def _add_main_path_nodes(workflow: StateGraph) -> None:
@@ -203,7 +202,6 @@ def _add_main_path_nodes(workflow: StateGraph) -> None:
     workflow.add_node("node_7", node_7_step)
     workflow.add_node("node_8", node_8_step)
     workflow.add_node("node_9", node_9_step)
-    workflow.add_node("node_summary", node_summary_step)
 
     workflow.add_edge("node_1", "node_2")
     workflow.add_conditional_edges("node_2", decide_after_node2)
@@ -213,8 +211,7 @@ def _add_main_path_nodes(workflow: StateGraph) -> None:
     workflow.add_edge("node_6", "node_7")
     workflow.add_edge("node_7", "node_8")
     workflow.add_edge("node_8", "node_9")
-    workflow.add_edge("node_9", "node_summary")
-    workflow.add_edge("node_summary", END)
+    workflow.add_edge("node_9", END)
 
 
 def build_workflow() -> StateGraph:

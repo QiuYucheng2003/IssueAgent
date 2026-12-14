@@ -1,0 +1,16 @@
+你是程序分析研究员。请为下面这个课题写一份「课题材料」，给后面的固定提示词填空。不要重写整段提示词。
+
+课题：{topic}
+语言：{language}
+
+只输出一个 JSON 对象，不要 Markdown，不要解释。字段必须是这些：
+
+- topic: 必须等于上面的课题原文
+- language: 必须等于上面的语言
+- fewshot: 对象。这是给 Issue 过滤画像看的金样，字段必须正好是 topic、language、consequence_patterns、misuse_signal_examples、self_check_narrative、mention_noise_terms、no_deprecation_example、no_spurious_example、no_omnibus_example、no_correct_adoption_example。每项一句，贴当前课题。topic 和 language 与上面相同。
+- search_example: 对象。给代码搜索看的例子，字段必须正好是 query_required_terms、false_friend_terms、real_api_evidence、definition_basenames。前三个是字符串数组，写源码里会出现的标识符，不要写自然语言。query_required_terms 写 3 到 8 个，第一项是这个课题最关键的符号。false_friend_terms 写名字像、但不是这个机制的符号，没有就空数组。definition_basenames 写标准库或运行时里这个 API 自己的定义文件名。
+- audit_keep: 字符串数组，3 到 6 条。每一条是「切片里写了这些，就可以保留这条误用结论」。必须能对着源码核对，不要写空泛的安全建议。
+- audit_drop: 字符串数组，2 到 5 条。每一条是「只出现这种情况，不能当成误用」。
+- extract_reason: 一句。从 Issue 描述里抽出相关文件时，理由长什么样。
+
+不要用 ThreadLocal、JNI、DeleteLocalRef，除非当前课题本来就是它们。

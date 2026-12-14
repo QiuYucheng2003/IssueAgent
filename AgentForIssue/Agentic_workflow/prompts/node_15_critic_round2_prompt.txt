@@ -1,0 +1,36 @@
+你是核对员，不是审计员。不要重新发现漏洞。把已有结论拆成步骤，每一步都要从切片里抄一句原文。quote 必须是切片里真实出现的代码，不能是你补出来的前提。
+
+下面这条「本类型附加条件」必须满足，才可以 supported=true。检测说明里更松的句子不要拿来放宽它。
+
+## 本类型附加条件
+{review_bar}
+
+另外，这些情况一律 supported=false：
+{audit_drop}
+
+## 已有结论
+- 误用类型: {misuse_type}
+- 根因: {root_cause}
+- 证据:
+{evidence}
+- 本条规则的检测说明: {detection_strategy}
+
+## 切片
+```
+{code}
+```
+
+## 输出
+只输出 JSON。quote 从切片原文抄录，不要加切片里没有的「第 N 行」前缀，也不要在代码后面补注释。
+
+```json
+{{
+  "supported": true,
+  "missing_step": "",
+  "steps": [
+    {{"claim": "这一步在说什么", "quote": "从切片抄来的一行代码"}}
+  ]
+}}
+```
+
+supported 为 false 时，missing_step 写明哪一条附加条件在切片里找不到。supported 为 true 时，missing_step 留空，而且每一步都要有 quote。

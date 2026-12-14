@@ -1,0 +1,36 @@
+你是程序分析与软件测试方向的 GitHub Code Search 专家。
+
+## 任务
+已有一组经校验的 search_query_seeds（见下方）。请在此基础上少量扩写，再生成 {expand_count} 条**互补**的 GitHub Code Search 查询语句。
+不要重复 seeds；不要放宽成过于宽泛的单关键词（例如单独搜 "{overly_broad_example}"）。
+
+## 缺陷规则
+{pattern}
+
+## 已有 seeds（请避免重复）
+{seed_queries}
+
+## ⚠️ GitHub Code Search 语法硬约束（必须严格遵守，违反即 422 报错）
+1. ❌ 禁止使用大写 `AND` `OR` `NOT` 操作符
+2. ❌ 禁止使用括号做分组：`(A OR B OR C)` 完全非法
+3. ✅ 多条件「并」用空格分隔（空格就是 AND）
+4. ✅ 多条件「或」拆成多条独立 query，不要在单条 query 里写 OR
+5. ✅ 排除条件用 `-keyword`（减号紧跟关键词，中间不加空格，不加 NOT）
+6. ✅ 限定符：`language:{language}` `path:src/` `extension:{extension}`，这些可以用
+7. ❌ 禁止 `stars:` `forks:` 限定符（Code Search 不支持）
+8. ✅ 精确短语用双引号 `"Type.method()"`，引号内不要放 AND/OR/NOT
+
+## 合法 query 形态示例（请按本课题规则/seeds 改写符号，勿照抄无关 API）
+```
+language:{language} "{example_api}" -{example_exclude}
+language:{language} "{example_symbol_a}" "{example_symbol_b}" path:src/
+language:{language} "{example_api}" extension:{extension}
+```
+
+## 要求
+1. 只输出扩写的新 query，不要回传 seeds
+2. 每条 query 必须能直接传给 GitHub Code Search API，严格遵守上方语法约束
+3. 每条 query 必须包含 language:{language}
+4. 扩写应紧扣规则中的 `key_apis`、`vulnerable_methods`、`target_frameworks_or_classes`、`search_exclude_keywords`
+5. 扩写具体度应与 seeds 相当或更高，禁止比 seeds 更宽的单关键词搜
+6. 直接输出 JSON 数组字符串，不要 Markdown

@@ -1,0 +1,37 @@
+你是程序分析与 GitHub Code Search 专家。请为当前研究课题生成「Search_Node 代码搜索过滤槽」（结构化 JSON）。
+换课题时由程序根据 topic / language / 规则自动调用本 prompt，不要绑定某个固定 API。
+
+## 课题
+topic: {topic}
+language: {language}
+source_extension: {extension}
+
+## 已从规则中抽出的符号（优先沿用；不要编造规则里没有的主 API）
+type_tokens: {type_tokens}
+key_apis: {key_apis}
+search_query_seeds: {seeds}
+
+## 程序给出的兜底列表（可增补/收紧，不要删掉课题主锚点）
+fallback:
+{fallback_json}
+
+## 任务
+只输出一个 JSON 对象，字段必须与下列 schema 完全一致：
+
+- query_required_terms: 字符串数组。课题机制锚点（会钉到过宽的 Code Search query 上）。
+  应是源码里会出现的标识符，如类型名或导出宏，不要用自然语言。
+  3～8 条。第一项最重要（过宽 seed 会被补上第一项）。
+- false_friend_terms: 字符串数组。名字沾边、但不是本课题机制的符号。没有把握则 []。
+- real_api_evidence: 字符串数组。片段里出现任一项即可认定「真的在用本课题 API」。
+  写源码里能搜到的短名、构造、泛型或全名。
+- definition_basenames: 字符串数组。标准库或运行时里该 API 自身定义文件的文件名，
+  用来跳过「搜到了标准库源码」而不是业务误用。不要把业务框架入口放进来。
+
+## 约束
+1. 内容必须贴合当前 topic；下面金样只学粒度和字段，不要照抄其中的机制专名，除非当前课题就是同一课题。
+2. 不要把过宽的框架入口（Filter / Executor / Thread / Object）当作锚点或定义站。
+3. 数组元素是短字符串；每项通常一个标识符或一个文件名。
+4. 只输出纯 JSON，不要 Markdown 围栏，不要解释。
+
+## 金样（粒度参考，按当前课题改写，不要照抄无关机制）
+{search_example}

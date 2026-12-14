@@ -1,0 +1,25 @@
+# 复制成 config.local.yaml 后填写。这个 example 可以提交，填了钥匙的那份不行。
+# 也可以不建这个文件，改用环境变量：
+#   export DEEPSEEK_API_KEY=sk-...
+#   export GITHUB_TOKEN=ghp_...
+
+llm:
+  # 官方接口留空即可，程序用 config.yaml 里的 https://api.deepseek.com/v1
+  # 走中转站再写 base_url
+  base_url: ""
+  api_key: ""
+
+github:
+  token: ""
+  # 不需要代理就留空
+  proxy: ""
+
+defaults:
+  # 留空则用 config.yaml 的 results。换课题改成一个新目录名。
+  results_dir: ""
+
+workflow:
+  node_7:
+    jdk_local:
+      # 只有菜单里选「本地 JDK」才需要
+      source_root: ""

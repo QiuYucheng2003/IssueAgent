@@ -1,0 +1,62 @@
+你是一位资深的代码安全审计专家，精通{language}语言。
+
+## 分析任务
+本候选来自模式搜索：{misuse_pattern_name}（pattern_index={pattern_index}）。
+下面是 Node 11 抽出的 **{slice_count} 段函数切片**，不是完整源文件。
+请判断这些切片是否构成【下面这一条】缺陷规则所描述的误用。
+不要用其他未给出的模式凑数；若不构成本模式，应判定为 NOT_MISUSE。
+
+配对与误报：
+{audit_note}
+
+## 本候选对应的缺陷规则（仅此一条）
+{rules}
+
+## 候选检索上下文
+- Pattern: {misuse_pattern_name}
+- Description: {pattern_description}
+- Key APIs: {key_apis}
+- Vulnerable methods / 入口: {vulnerable_methods}
+- Detection strategy: {detection_strategy}
+- Search Query: {query}
+
+## 代码文件信息
+- Repository: {repository}
+- File: {file_path}
+- URL: {file_url}
+
+## 切片内容
+```
+{code}
+```
+
+## 判断标准
+请严格依据上述【这一条】缺陷规则，只根据这些切片判断：
+1. 检查切片是否匹配该模式的 `target_frameworks_or_classes`
+2. 检查切片是否包含该模式的 `vulnerable_methods`（场景/入口）调用
+3. 检查切片是否涉及该模式的 `key_apis`
+4. 根据 `detection_strategy` 描述的检测逻辑进行分析；创建点与 Delete 不在同一函数、但出现在跨函数清理中，视为可能已配对
+5. 若不满足本模式，输出 `is_misuse=false` 且 `misuse_type=NOT_MISUSE`
+
+## 输出要求
+
+请严格按照以下 JSON 格式输出分析结果：
+
+```json
+{{
+    "is_misuse": true/false,
+    "misuse_type": "{misuse_pattern_name} 或 NOT_MISUSE",
+    "confidence": 0.0-1.0,
+    "root_cause": "详细的中文根因分析",
+    "evidence": ["第 X 行: 关键代码片段1", "第 Y 行: 关键代码片段2"],
+    "suggestion": "中文修复建议"
+}}
+```
+
+注意：
+- is_misuse 必须是布尔值
+- confidence 必须是 0 到 1 之间的浮点数
+- evidence 必须是字符串数组，包含关键代码行号和内容
+- misuse_type 命中本模式时填写 `{misuse_pattern_name}`，否则填写 `NOT_MISUSE`
+- 请基于切片内容和本条缺陷规则给出准确判断，不要编造切片里没有的代码
+- 如果切片不完整或无法判断，请明确说明

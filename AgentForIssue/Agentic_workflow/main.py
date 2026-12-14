@@ -18,7 +18,7 @@ from Agentic_workflow.workflow import (
     build_workflow,
     build_workflow_direct_queries,
 )
-from Agentic_workflow.config_loader import get_default, reload_config
+from Agentic_workflow.config_loader import get_base_dir, get_default, get_results_dir, reload_config
 
 
 def resolve_topic_language(args):
@@ -74,7 +74,7 @@ def run_complete_workflow(args):
     use_direct_queries = args.query is not None and len(args.query) > 0
 
     print(f"\n{'='*60}")
-    print("完整流程：Keyword_Node → Profile_Node → Issue_Node → IssueCode_Node → Commit_Node → Fact_Node → Rule_Node → Search_Node → CandidateCode_Node → Verify_Node → Summary_Node")
+    print("完整流程：Keyword_Node → Profile_Node → Issue_Node → IssueCode_Node → Commit_Node → Fact_Node → Rule_Node → Search_Node → CandidateCode_Node → Verify_Node")
     print(f"  （当前课题: {topic} | 语言: {language}，来自 config.yaml，可用 --topic/--language 覆盖）")
     print(f"{'='*60}")
 
@@ -169,6 +169,10 @@ def run_complete_workflow(args):
             if nine.get("success"):
                 print(f"   - 验证候选数: {nine.get('verified_count', 0)}")
                 print(f"   - 确认误用数: {nine.get('misuse_count', 0)}")
+                if nine.get("skipped_count") is not None:
+                    print(f"   - 无切片跳过: {nine.get('skipped_count', 0)}")
+                if nine.get("llm_calls") is not None:
+                    print(f"   - 调用 LLM: {nine.get('llm_calls', 0)}")
             if nine.get("error"):
                 print(f"   - 错误信息: {nine['error']}")
 
@@ -198,6 +202,48 @@ def run_complete_workflow(args):
         traceback.print_exc()
 
 
+def _prompt_pipeline_scope(node_title: str, allow_jdk: bool = False, language: str = "") -> str:
+    from Agentic_workflow.nodes import (
+        _load_node7_search_scope,
+        _normalize_node7_search_scope,
+    )
+
+    lang = (language or "").strip().lower()
+    if lang not in {"java", "c", "c++", "cpp"}:
+        shown = language.strip() if language and language.strip() else "defaults.language"
+        print(f"\n{node_title} 按当前语言搜索 GitHub：{shown}")
+        return "best_match"
+
+    saved = _load_node7_search_scope()
+    last = _normalize_node7_search_scope(saved.get("search_scope")) if saved else "best_match"
+    if last == "android_app":
+        last_label = "2. Android 应用定向"
+    elif last == "jdk_local":
+        last_label = "3. 本地 JDK 源码" if allow_jdk else "本地 JDK（本节点不可用）"
+    else:
+        last_label = "1. 原来的（GitHub best match）"
+    print(f"\n{'='*60}")
+    print(f"{node_title} 搜索范围:")
+    print(f"{'='*60}")
+    print("  1. 原来的（GitHub best match / node_7_modeN）")
+    print("  2. Android 应用定向（node_7_android_modeN）")
+    if allow_jdk:
+        print("  3. 本地 JDK 源码（node_7_jdk_modeN，读 config 里的 source_root）")
+        print(f"  上次选择: {last_label}（这次仍须选 1、2 或 3）")
+    else:
+        print(f"  上次选择: {last_label}（这次仍须选 1 或 2）")
+    print(f"{'='*60}")
+    while True:
+        choice = input("请输入 1、2 或 3: " if allow_jdk else "请输入 1 或 2: ").strip()
+        if choice == "1":
+            return "best_match"
+        if choice == "2":
+            return "android_app"
+        if allow_jdk and choice == "3":
+            return "jdk_local"
+        print("请输入有效的选项（1、2 或 3）" if allow_jdk else "请输入有效的选项（1 或 2）")
+
+
 def run_single_node(node_choice, args):
     from Agentic_workflow.nodes import (
         run_node_0,
@@ -205,15 +251,31 @@ def run_single_node(node_choice, args):
         run_node_2,
         run_node_3,
         run_node_4,
+        run_node_4_search,
+        run_node_14,
         run_node_5,
         run_node_6,
         run_node_7,
         run_node_8,
         run_node_9,
         run_node_10,
-        run_node_11,
-        run_node_summary,
     )
+    from Agentic_workflow.node_11 import run_node_11
+    from Agentic_workflow.node_15 import run_node_15
+    from Agentic_workflow.node_16 import run_node_16
+    from Agentic_workflow.node_17 import run_node_17
+    from Agentic_workflow.node_18 import run_node_18
+    from Agentic_workflow.node_19 import run_node_19
+    from Agentic_workflow.node_20 import run_node_20
+    from Agentic_workflow.node_21 import run_node_21
+    from Agentic_workflow.node_22 import run_node_22
+    from Agentic_workflow.node_23 import run_node_23
+    from Agentic_workflow.node_24 import run_node_24
+    from Agentic_workflow.node_25 import run_node_25
+    from Agentic_workflow.node_26 import run_node_26
+    from Agentic_workflow.node_27 import run_node_27
+    from Agentic_workflow.node_28 import run_node_28
+    from Agentic_workflow.node_29 import run_node_29
     from Agentic_workflow.workflow import NODE_CONFIG
 
     topic, language = resolve_topic_language(args)
@@ -238,7 +300,7 @@ def run_single_node(node_choice, args):
             print(f"   - 错误信息: {result['error']}")
     elif node_choice == 2:
         print(f"\n🚀 单独运行 Issue_Node（漏洞打捞）...")
-        queries_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "node_0_keywords.txt")
+        queries_file = os.path.join(get_base_dir(), "node_0_keywords.txt")
         if os.path.exists(queries_file):
             with open(queries_file, "r") as f:
                 queries = [line.strip() for line in f if line.strip()]
@@ -293,6 +355,53 @@ def run_single_node(node_choice, args):
             print(f"   - 报告: {result.get('report_file', '')}")
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 13:
+        print(f"\n🚀 单独运行 Commit_Search_Node（直接搜索 commit 入库）...")
+        queries_file = os.path.join(get_base_dir(), "node_0_keywords.txt")
+        if os.path.exists(queries_file):
+            with open(queries_file, "r") as f:
+                queries = [line.strip() for line in f if line.strip()]
+        else:
+            queries = args.query or []
+
+        if not queries:
+            print("❌ 没有找到关键词，请先运行 Keyword_Node 或使用 --query 参数")
+            return
+
+        result = run_node_4_search(
+            topic=topic,
+            language=language,
+            queries=queries,
+            **NODE_CONFIG.get("node_4_search", {}),
+        )
+        print(f"\n📊 Commit_Search_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success"):
+            print(f"   - 本轮新增: {result.get('added_count', 0)}")
+            print(f"   - 提交库: {result.get('result_file', '')}")
+            for stat in result.get("per_query_stats") or []:
+                print(
+                    f"   - {stat.get('query')}: "
+                    f"+{stat.get('accepted', 0)} "
+                    f"llm={stat.get('llm_seen', 0)} "
+                    f"({stat.get('stop_reason', '')})"
+                )
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 14:
+        print(f"\n🚀 单独运行 Merge_Commit_Node（两路 commit 库按 sha 并集）...")
+        result = run_node_14(**NODE_CONFIG.get("node_14", {}))
+        print(f"\n📊 Merge_Commit_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success"):
+            print(f"   - Issue 通道: {result.get('issue_count', 0)}")
+            print(f"   - 搜索通道: {result.get('search_count', 0)}")
+            print(f"   - 搜索入选: {result.get('search_kept', 0)}")
+            print(f"   - sha 碰撞丢弃: {result.get('search_dropped_dup', 0)}")
+            print(f"   - 并集条数: {result.get('final_count', 0)}")
+            print(f"   - 并集文件: {result.get('result_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
     elif node_choice == 5:
         print(f"\n🚀 单独运行 Fact_Node（生成 case facts，不合成规则）...")
         result = run_node_5()
@@ -311,7 +420,8 @@ def run_single_node(node_choice, args):
                 f"not_ok={bs.get('skipped_not_ok', 0)} "
                 f"no_issue={bs.get('skipped_no_issue', 0)} "
                 f"no_primary={bs.get('skipped_no_primary', 0)} "
-                f"dup_sha={bs.get('skipped_dup_sha', 0)}"
+                f"dup_sha={bs.get('skipped_dup_sha', 0)} "
+                f"search={bs.get('accepted_commit_search', 0)}"
             )
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
@@ -330,14 +440,22 @@ def run_single_node(node_choice, args):
             print(f"   - 错误信息: {result['error']}")
     elif node_choice == 7:
         print(f"\n🚀 单独运行 Search_Node（零日搜索）...")
+        _, language = resolve_topic_language(args)
+        search_scope = _prompt_pipeline_scope("Search_Node", language=language)
+        node7_kwargs = dict(NODE_CONFIG.get("node_7", {}) or {})
+        node7_kwargs.pop("android_app", None)
+        node7_kwargs.pop("jdk_local", None)
+        node7_kwargs["search_scope"] = search_scope
         result = run_node_7(
-            **NODE_CONFIG.get("node_7", {}),
+            **node7_kwargs,
             language=language,
             topic=topic,
         )
         print(f"\n📊 Search_Node 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
         if result.get("success"):
+            if result.get("search_scope"):
+                print(f"   - 搜索范围: {result.get('search_scope')}")
             if result.get("rules_file"):
                 print(f"   - 规则文件: {result.get('rules_file')}")
             if result.get("topic_filters_file"):
@@ -348,9 +466,13 @@ def run_single_node(node_choice, args):
                 print(f"   - 候选前缀: {result.get('candidates_stem')}_modeN_candidates.jsonl")
             print(f"   - 本轮新增候选: {result.get('candidates_count', 0)}")
             print(f"   - 模式数: {result.get('patterns_count', 0)}")
+            if result.get("search_languages"):
+                print(f"   - 搜索语言: {result.get('search_languages')}")
             for stat in result.get("per_mode_stats") or []:
+                lang = stat.get("search_language") or ""
+                prefix = f"[{lang}] " if lang else ""
                 print(
-                    f"   - mode{stat.get('pattern_index')} {stat.get('pattern_name', '')}: "
+                    f"   - {prefix}mode{stat.get('pattern_index')} {stat.get('pattern_name', '')}: "
                     f"+{stat.get('accepted', 0)}/{stat.get('queries_used', 0)} "
                     f"(hit={stat.get('queries_hit', 0)}, miss={stat.get('queries_miss', 0)})"
                 )
@@ -358,25 +480,46 @@ def run_single_node(node_choice, args):
             print(f"   - 错误信息: {result['error']}")
     elif node_choice == 8:
         print(f"\n🚀 单独运行 CandidateCode_Node（候选源码下载）...")
-        result = run_node_8(**NODE_CONFIG.get("node_8", {}))
+        _, language = resolve_topic_language(args)
+        search_scope = _prompt_pipeline_scope("CandidateCode_Node", language=language)
+        node8_kwargs = dict(NODE_CONFIG.get("node_8", {}) or {})
+        node8_kwargs["search_scope"] = search_scope
+        result = run_node_8(**node8_kwargs)
         print(f"\n📊 CandidateCode_Node 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
         if result.get("success"):
+            if result.get("search_scope"):
+                print(f"   - 搜索范围: {result.get('search_scope')}")
+            if result.get("candidates_stem"):
+                print(f"   - 候选前缀: {result.get('candidates_stem')}_modeN_candidates.jsonl")
             print(f"   - 总条目: {result.get('total', 0)}")
-            print(f"   - 跳过(已 True): {result.get('skipped', 0)}")
+            print(f"   - 跳过(已补全): {result.get('skipped', 0)}")
             print(f"   - 本轮成功: {result.get('newly_true', 0)}")
             print(f"   - 本轮失败: {result.get('still_false', 0)}")
+            print(f"   - 本轮 native 文件: {result.get('native_downloaded', 0)}")
             print(f"   - 源码目录: {result.get('source_code_dir', '')}")
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
     elif node_choice == 9:
         print(f"\n🚀 单独运行 Verify_Node（代码验证）...")
-        result = run_node_9(language=language, **NODE_CONFIG.get("node_9", {}))
+        _, language = resolve_topic_language(args)
+        search_scope = _prompt_pipeline_scope("Verify_Node", allow_jdk=True, language=language)
+        node9_kwargs = dict(NODE_CONFIG.get("node_9", {}) or {})
+        node9_kwargs["search_scope"] = search_scope
+        result = run_node_9(language=language, **node9_kwargs)
         print(f"\n📊 Verify_Node 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
         if result.get("success"):
+            if result.get("search_scope"):
+                print(f"   - 搜索范围: {result.get('search_scope')}")
+            if result.get("candidates_stem"):
+                print(f"   - 候选前缀: {result.get('candidates_stem')}_modeN_candidates.jsonl")
             print(f"   - 验证候选数: {result.get('verified_count', 0)}")
             print(f"   - 确认误用数: {result.get('misuse_count', 0)}")
+            if result.get("skipped_count") is not None:
+                print(f"   - 无切片跳过: {result.get('skipped_count', 0)}")
+            if result.get("llm_calls") is not None:
+                print(f"   - 调用 LLM: {result.get('llm_calls', 0)}")
             if result.get("verified_file"):
                 print(f"   - 结果文件: {result['verified_file']}")
             if result.get("report_file"):
@@ -384,61 +527,351 @@ def run_single_node(node_choice, args):
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
     elif node_choice == 10:
-        print(f"\n🚀 单独运行 Checker_Node（根据规则生成 SootUp 检测器）...")
-        result = run_node_10(**NODE_CONFIG.get("node_10", {}))
-        print(f"\n📊 Checker_Node 结果:")
+        print("\n🚀 单独运行 Repo_Node（按种子仓库和 topic 标签收集）...")
+        result = run_node_10(
+            topic=topic,
+            language=language,
+            **NODE_CONFIG.get("node_10", {}),
+        )
+        print("\n📊 Repo_Node 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
-        if result.get("skipped"):
-            print(f"   - 已跳过: 规则未变且上次编译成功")
-        if result.get("success") or result.get("tool_dir"):
-            print(f"   - 规则文件: {result.get('rules_file', '')}")
-            print(f"   - 模式数: {result.get('pattern_count', 0)}")
-            print(f"   - 生成 checkers: {result.get('generated_count', 0)}")
-            print(f"   - 编译修复轮数: {result.get('repair_rounds', 0)}")
-            print(f"   - Maven 编译: {'通过' if result.get('compile_ok') else '未通过'}")
-            print(f"   - tool 目录: {result.get('tool_dir', '')}")
-            if result.get("manifest_file"):
-                print(f"   - manifest: {result['manifest_file']}")
+        print(f"   - 仓库数: {result.get('count', 0)}")
+        print(f"   - 本轮新增: {result.get('added', 0)}")
+        if result.get("repos_file"):
+            print(f"   - 名单: {result['repos_file']}")
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
     elif node_choice == 11:
-        print(f"\n🚀 单独运行 Detect_Node（SootUp 检测：单文件或工程）...")
-        result = run_node_11(**NODE_CONFIG.get("node_11", {}))
-        print(f"\n📊 Detect_Node 结果:")
+        print(f"\n🚀 单独运行 Extract_Node（按规则符号抽取所在函数）...")
+        _, language = resolve_topic_language(args)
+        search_scope = _prompt_pipeline_scope("Extract_Node", allow_jdk=True, language=language)
+        node11_kwargs = dict(NODE_CONFIG.get("node_11", {}) or {})
+        node11_kwargs["search_scope"] = search_scope
+        result = run_node_11(**node11_kwargs)
+        print(f"\n📊 Extract_Node 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
-        print(f"   - 模式: {result.get('mode', '')}")
-        if result.get("target"):
-            print(f"   - 目标: {result['target']}")
-        if result.get("output"):
-            print(f"   - findings: {result['output']}")
-        if result.get("finding_count") is not None:
-            print(f"   - 命中条数: {result['finding_count']}")
+        if result.get("success"):
+            if result.get("search_scope"):
+                print(f"   - 搜索范围: {result.get('search_scope')}")
+            if result.get("extract_prefix"):
+                print(f"   - 抽取前缀: {result.get('extract_prefix')}_modeN_extract.jsonl")
+            print(f"   - 候选条数: {result.get('total', 0)}")
+            print(f"   - hit_hints: {result.get('hint_count', 0)}")
+            for key, val in (result.get("by_status") or {}).items():
+                print(f"   - {key}: {val}")
+            for path in result.get("output_files") or []:
+                print(f"   - 产出: {path}")
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
-    elif node_choice == 12:
-        print(f"\n🚀 单独运行 Summary_Node（汇总 Keyword_Node–Verify_Node 产物）...")
-        result = run_node_summary(
-            topic=topic,
-            language=language,
-            **NODE_CONFIG.get("node_summary", {}),
+    elif node_choice == 15:
+        print(f"\n🚀 单独运行 Critic_Node（复核 Node 9 已确认的误用）...")
+        _, language = resolve_topic_language(args)
+        search_scope = _prompt_pipeline_scope("Critic_Node", allow_jdk=True, language=language)
+        result = run_node_15(
+            search_scope=search_scope,
+            **(NODE_CONFIG.get("node_15", {}) or {}),
         )
-        print(f"\n📊 Summary_Node 结果:")
+        print(f"\n📊 Critic_Node 结果:")
         print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
-        if result.get("summary_file"):
-            print(f"   - 总结文件: {result['summary_file']}")
-        if result.get("llm_used") is not None:
-            print(f"   - LLM 综述: {'已生成' if result.get('llm_used') else '未生成（仅漏斗统计）'}")
-        funnel = result.get("funnel") or {}
-        if funnel:
+        if result.get("success"):
+            print(f"   - Node 9 确认: {result.get('confirmed', 0)}")
+            print(f"   - 已核对: {result.get('checked', 0)}")
+            print(f"   - 留下: {result.get('kept', 0)}")
+            print(f"   - 拿掉: {result.get('dropped', 0)}")
+            print(f"   - 调用 LLM: {result.get('llm_calls', 0)}")
             print(
-                f"   - 漏斗: keywords={funnel.get('keywords', 0)} "
-                f"issues={funnel.get('issues', 0)} "
-                f"ok_commits={funnel.get('commit_ok', 0)} "
-                f"facts={funnel.get('case_facts', 0)} "
-                f"rules={funnel.get('rules', 0)} "
-                f"candidates={funnel.get('zero_day_candidates', 0)} "
-                f"misuse={funnel.get('confirmed_misuse', 0)}"
+                f"   - 已上报 43 条: 留下 {result.get('reported_kept', 0)}，"
+                f"拿掉 {result.get('reported_dropped', 0)}"
             )
+            if result.get("report_file"):
+                print(f"   - 报告文件: {result['report_file']}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 16:
+        print(f"\n🚀 单独运行 Gate_Node（按创建点过滤 Node 11 切片）...")
+        _, language = resolve_topic_language(args)
+        search_scope = _prompt_pipeline_scope("Gate_Node", allow_jdk=True, language=language)
+        result = run_node_16(search_scope=search_scope)
+        print(f"\n📊 Gate_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success") or result.get("total") is not None:
+            print(f"   - 候选: {result.get('total', 0)}")
+            print(f"   - 留下: {result.get('kept', 0)}")
+            print(f"   - 丢掉: {result.get('dropped', 0)}")
+            if result.get("confirmed_total"):
+                print(
+                    f"   - Node 9 确认: 留下 {result.get('confirmed_kept', 0)} / "
+                    f"{result.get('confirmed_total', 0)}"
+                )
+                print(
+                    f"   - 已上报: 留下 {result.get('reported_kept', 0)} / "
+                    f"{result.get('reported_total', 0)}"
+                )
+            if result.get("report_file"):
+                print(f"   - 报告文件: {result['report_file']}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 17:
+        print(f"\n🚀 单独运行 Dataset_Node（筛出小模型用的 commit）...")
+        result = run_node_17(**(NODE_CONFIG.get("node_17", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("success"):
+            print(f"   - 记录: {result.get('records', 0)}")
+            print(f"   - 非 ok: {result.get('skipped_not_ok', 0)}")
+            print(f"   - 一对一: {result.get('only_commit', 0)}")
+            print(f"   - 主 commit: {result.get('primary_commit', 0)}")
+            print(f"   - 重复 sha 丢掉: {result.get('skipped_duplicate_sha', 0)}")
+            print(f"   - 案例清单: {result.get('kept', 0)}")
+            print(f"   - 清单文件: {result.get('output_file', '')}")
+            if result.get("sample_extensions"):
+                print(
+                    f"   - 样本扩展名 ({result.get('extensions_source', '')}): "
+                    f"{', '.join(result.get('sample_extensions') or [])}"
+                )
+            print(f"   - useful: {result.get('useful', 0)}")
+            print(f"   - 无这种扩展名: {result.get('no_extension', 0)}")
+            print(f"   - 无本地源码: {result.get('no_source', 0)}")
+            print(f"   - 重复补丁: {result.get('duplicate_patch', 0)}")
+            print(f"   - 没有共同调用: {result.get('no_shared_change', 0)}")
+            if result.get("useful_file"):
+                print(f"   - useful 文件: {result.get('useful_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 18:
+        print(f"\n🚀 单独运行 Dataset_Node（逐条判定补丁是否贴近 topic）...")
+        result = run_node_18(topic=topic, **(NODE_CONFIG.get("node_18", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 留下: {result.get('kept', 0)}")
+            print(f"   - 丢掉: {result.get('dropped', 0)}")
+            print(f"   - 沿用缓存: {result.get('reused', 0)}")
+            print(f"   - 新判: {result.get('judged', 0)}")
+            print(f"   - 调用失败: {result.get('failed', 0)}")
+            if result.get("kept_file"):
+                print(f"   - 留下文件: {result.get('kept_file', '')}")
+            if result.get("judgments_file"):
+                print(f"   - 判定文件: {result.get('judgments_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 19:
+        print(f"\n🚀 单独运行 Dataset_Node（按改动块再切一刀）...")
+        result = run_node_19(topic=topic, **(NODE_CONFIG.get("node_19", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 留下: {result.get('kept', 0)}")
+            print(f"   - 丢掉: {result.get('dropped', 0)}")
+            print(f"   - 未完成: {result.get('incomplete', 0)}")
+            print(f"   - 改动块: {result.get('hunks', 0)}")
+            print(f"   - 块留下: {result.get('hunks_kept', 0)}")
+            print(f"   - 块丢掉: {result.get('hunks_dropped', 0)}")
+            print(f"   - 沿用缓存: {result.get('reused', 0)}")
+            print(f"   - 新判: {result.get('judged', 0)}")
+            print(f"   - 调用失败: {result.get('failed', 0)}")
+            if result.get("kept_file"):
+                print(f"   - 留下文件: {result.get('kept_file', '')}")
+            if result.get("judgments_file"):
+                print(f"   - 判定文件: {result.get('judgments_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 20:
+        print(f"\n🚀 单独运行 Dataset_Node（补留下文件用到的头文件）...")
+        result = run_node_20(**(NODE_CONFIG.get("node_20", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 新补: {result.get('downloaded', 0)}")
+            print(f"   - 已有: {result.get('cached', 0)}")
+            print(f"   - 系统头文件: {result.get('system', 0)}")
+            print(f"   - 第三方: {result.get('third_party', 0)}")
+            print(f"   - 找不到: {result.get('unresolved', 0)}")
+            print(f"   - 失败: {result.get('error', 0) + result.get('tree_error', 0)}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 21:
+        print(f"\n🚀 单独运行 Dataset_Node（抽取正例和反例）...")
+        result = run_node_21(**(NODE_CONFIG.get("node_21", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 正反例: {result.get('pairs', 0)}")
+            print(f"   - 留下: {result.get('kept', 0)}")
+            print(f"   - 丢掉: {result.get('dropped', 0)}")
+            print(f"   - 并进函数体: {result.get('merged', 0)}")
+            if result.get("pairs_file"):
+                print(f"   - 正反例文件: {result.get('pairs_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 22:
+        print(f"\n🚀 单独运行 Dataset_Node（按一处误用分组）...")
+        result = run_node_22(**(NODE_CONFIG.get("node_22", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 误用: {result.get('groups', 0)}")
+            print(f"   - 单函数: {result.get('single', 0)}")
+            print(f"   - 多函数: {result.get('multi', 0)}")
+            print(f"   - 最大一组: {result.get('largest', 0)}")
+            if result.get("groups_file"):
+                print(f"   - 分组文件: {result.get('groups_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 23:
+        print(f"\n🚀 单独运行 Dataset_Node（按一处误用画图）...")
+        result = run_node_23(**(NODE_CONFIG.get("node_23", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 误用: {result.get('groups', 0)}")
+            print(f"   - 拆开: {result.get('split', 0)}")
+            print(f"   - 图: {result.get('graphs', 0)}")
+            print(f"   - 有路径: {result.get('with_marked_path', 0)}")
+            print(f"   - 退回顺序: {result.get('fallback_groups', 0)}")
+            if result.get("graphs_file"):
+                print(f"   - 图文件: {result.get('graphs_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 24:
+        print(f"\n🚀 单独运行 Dataset_Node（筛出能说明误用的图）...")
+        result = run_node_24(**(NODE_CONFIG.get("node_24", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 留下: {result.get('kept', 0)}")
+            print(f"   - 去掉: {result.get('dropped', 0)}")
+            print(f"   - 图: {result.get('graphs', 0)}")
+            print(f"   - 敏感调用没被改: {result.get('sensitive_unchanged', 0)}")
+            print(f"   - 宏没展开: {result.get('unresolved_macro', 0)}")
+            print(f"   - 看不到敏感调用: {result.get('no_sensitive_edit', 0)}")
+            if result.get("samples_file"):
+                print(f"   - 样本: {result.get('samples_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 25:
+        print(f"\n🚀 单独运行 Dataset_Node（逐对图写事实）...")
+        result = run_node_25(**(NODE_CONFIG.get("node_25", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 可用: {result.get('usable', 0)}")
+            print(f"   - 失败: {result.get('failed', 0)}")
+            print(f"   - 沿用: {result.get('reused', 0)}")
+            print(f"   - 新写: {result.get('written', 0)}")
+            if result.get("facts_file"):
+                print(f"   - 事实: {result.get('facts_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 26:
+        print(f"\n🚀 单独运行 Dataset_Node（事实归成训练类）...")
+        result = run_node_26(**(NODE_CONFIG.get("node_26", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 输入: {result.get('input', 0)}")
+            print(f"   - 可用: {result.get('usable', 0)}")
+            print(f"   - 签名: {result.get('signatures', 0)}")
+            print(f"   - 类数: {result.get('patterns', 0)}")
+            print(f"   - 主类: {result.get('primary_pattern_id', '')} ({result.get('primary_count', 0)})")
+            print(f"   - 可训练: {result.get('for_training_patterns', [])}")
+            if result.get("patterns_file"):
+                print(f"   - 类别文件: {result.get('patterns_file', '')}")
+            if result.get("assignments_file"):
+                print(f"   - 归属: {result.get('assignments_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 27:
+        print(f"\n🚀 单独运行 Dataset_Node（主类做成训练图）...")
+        result = run_node_27(**(NODE_CONFIG.get("node_27", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("input") is not None:
+            print(f"   - 对: {result.get('pairs', 0)}")
+            print(f"   - 图: {result.get('graphs', 0)}")
+            print(f"   - yes: {result.get('yes', 0)}")
+            print(f"   - no: {result.get('no', 0)}")
+            print(f"   - 对照: {result.get('baseline_correct', 0)}/{result.get('baseline_total', 0)}")
+            print(f"   - 划分: {result.get('split', '')}")
+            if result.get("graphs_file"):
+                print(f"   - 训练图: {result.get('graphs_file', '')}")
+            if result.get("vocab_file"):
+                print(f"   - 词表: {result.get('vocab_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 28:
+        print(f"\n🚀 单独运行 Dataset_Node（训练主类 GCN）...")
+        result = run_node_28(**(NODE_CONFIG.get("node_28", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("test_total"):
+            print(f"   - 折数: {result.get('folds', 0)}")
+            print(f"   - 测试: {result.get('test_correct', 0)}/{result.get('test_total', 0)}")
+            print(f"   - 改前分数更高: {result.get('pair_no_higher', 0)}/{result.get('pair_total', 0)}")
+            print("   - 正类: 仍有误用（no），各折测试图合在一起")
+            print(
+                f"   - TP/FP/FN/TN: "
+                f"{result.get('tp', 0)}/{result.get('fp', 0)}/{result.get('fn', 0)}/{result.get('tn', 0)}"
+            )
+            print(
+                f"   - P/R/F1: "
+                f"{result.get('precision')} / {result.get('recall')} / {result.get('f1')}"
+            )
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
+            if result.get("model_file"):
+                print(f"   - 权重: {result.get('model_file', '')}")
+            if result.get("runs_file"):
+                print(
+                    f"   - 历史: {result.get('runs_file', '')}"
+                    f" | {result.get('graph_id', '')}"
+                    f" | 第 {result.get('run_id', 0)} 次"
+                )
+        if result.get("error"):
+            print(f"   - 错误信息: {result['error']}")
+    elif node_choice == 29:
+        print(f"\n🚀 单独运行 Dataset_Node（给 Node 11 切片打分）...")
+        result = run_node_29(**(NODE_CONFIG.get("node_29", {}) or {}))
+        print(f"\n📊 Dataset_Node 结果:")
+        print(f"   - 执行状态: {'✅ 成功' if result.get('success') else '❌ 失败'}")
+        if result.get("hints") is not None:
+            print(f"   - 切片: {result.get('hints', 0)}")
+            print(f"   - 打分: {result.get('scored', 0)}")
+            print(f"   - 没有正文: {result.get('empty_body', 0)}")
+            print(f"   - 判成 no: {result.get('predicted_no', 0)}")
+            print(f"   - 判成 yes: {result.get('predicted_yes', 0)}")
+            print(f"   - 判成 no 且没有释放: {result.get('predicted_no_without_release', 0)}")
+            print(f"   - 候选留下: {result.get('candidates_kept', 0)}")
+            print(f"   - 候选拿掉: {result.get('candidates_dropped', 0)}")
+            print(f"   - 其他类型跳过的切片: {result.get('skipped_hints', 0)}")
+            if result.get("scores_file"):
+                print(f"   - 分数: {result.get('scores_file', '')}")
+            if result.get("report_file"):
+                print(f"   - 报告: {result.get('report_file', '')}")
         if result.get("error"):
             print(f"   - 错误信息: {result['error']}")
 
@@ -474,6 +907,7 @@ def main():
     print(f"{'='*60}")
     print(f"研究课题: {topic}")
     print(f"目标语言: {language}")
+    print(f"结果目录: {get_results_dir()}")
     print(f"（来源: config.yaml defaults；可用 --topic / --language 覆盖）")
     if args.query:
         print(f"直接关键词: {args.query}")
@@ -483,7 +917,7 @@ def main():
         print(f"\n{'='*60}")
         print(f"请选择运行模式:")
         print(f"{'='*60}")
-        print(f"  1. 完整流程（Keyword_Node → … → Verify_Node → Summary_Node）")
+        print(f"  1. 完整流程（Keyword_Node → … → Verify_Node）")
         print(f"  2. 单独运行某个节点")
         print(f"  3. 退出")
         print(f"{'='*60}")
@@ -511,22 +945,39 @@ def main():
             print(f"  2. Issue_Node - 漏洞打捞（搜索+过滤入库）")
             print(f"  3. IssueCode_Node - Issue 源码下载/补全")
             print(f"  4. Commit_Node - 从 Issue/PR 反查提交入库")
+            print(f" 13. Commit_Search_Node - 直接搜索 commit（追加写入 node_4_commits_search.jsonl）")
+            print(f" 14. Merge_Commit_Node - 两路 commit 库并集（写出 node_4_commits_final.jsonl）")
             print(f"  5. Fact_Node - 生成 case facts（不合成规则）")
             print(f"  6. Rule_Node - 从已有 case facts 合成规则")
-            print(f"  7. Search_Node - 零日搜索")
-            print(f"  8. CandidateCode_Node - 候选源码下载")
-            print(f"  9. Verify_Node - 代码验证")
-            print(f" 10. Checker_Node - 根据规则生成 SootUp 检测器（tool/）")
-            print(f" 11. Detect_Node - 跑检测器（config.yaml 的 node_11.target：.java / 工程目录 / .jar）")
-            print(f" 12. Summary_Node - 汇总 Keyword_Node–Verify_Node 产物，写出 node_summary.md")
+            print(f"  7. Search_Node - 零日搜索（原来的 / Android 应用定向）")
+            print(f"  8. CandidateCode_Node - 候选源码下载（原来的 / Android 应用定向）")
+            print(f"  9. Verify_Node - 代码验证（原来的 / Android / 本地 JDK）")
+            print(f" 10. Repo_Node - 按种子仓库和 topic 标签收集，写出 topic_repos.jsonl")
+            print(f" 11. Extract_Node - 静态抽取（原来的 / Android / 本地 JDK）")
+            print(f" 15. Critic_Node - 复核 Node 9 已确认的误用（原来的 / Android / 本地 JDK）")
+            print(f" 16. Gate_Node - 按创建点过滤 Node 11 切片（不调模型，不改 Node 9）")
+            print(f" 17. Dataset_Node - 筛 commit 清单，再写出 node_17_useful_data.jsonl")
+            print(f" 18. Dataset_Node - 逐条判定补丁是否贴近 topic")
+            print(f" 19. Dataset_Node - 按改动块再切一刀")
+            print(f" 20. Dataset_Node - 补留下文件用到的头文件")
+            print(f" 21. Dataset_Node - 抽取正例和反例")
+            print(f" 22. Dataset_Node - 按一处误用分组")
+            print(f" 23. Dataset_Node - 按一处误用画图")
+            print(f" 24. Dataset_Node - 筛出能说明误用的图")
+            print(f" 25. Dataset_Node - 逐对图写事实")
+            print(f" 26. Dataset_Node - 事实归成训练类")
+            print(f" 27. Dataset_Node - 主类做成训练图")
+            print(f" 28. Dataset_Node - 训练主类 GCN")
+            print(f" 29. Dataset_Node - 给 Node 11 切片打分")
             print(f"{'='*60}")
 
+            valid_nodes = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29"}
             while True:
                 node_choice = input("请输入节点编号: ").strip()
-                if node_choice in [str(i) for i in range(13)]:
+                if node_choice in valid_nodes:
                     node_choice = int(node_choice)
                     break
-                print("请输入有效的选项（0-12）")
+                print("请输入上面列出的编号")
 
             run_single_node(node_choice, args)
 

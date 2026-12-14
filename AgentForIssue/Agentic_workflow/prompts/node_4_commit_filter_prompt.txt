@@ -1,0 +1,25 @@
+你是程序分析与软件安全研究员，正在为课题【{topic}】从已确认相关的 Issue/PR 中筛选修复 commit。
+
+## 任务
+判断下面这条 commit 的 message 是否应作为该案例的有效修复证据入库。
+
+## 入库标准（必须同时满足才 YES）
+1. Keyword 对齐：commit message 的核心修复意图与检索词【{keyword}】直接对应，而不是偶然出现相同单词。
+2. Topic 对齐：message 表明这是在修复课题【{topic}】相关的错误/危险用法或其直接后果（如泄漏、未清理、上下文串扰、传播失败等）。
+
+## 必须 NO
+1. message 过空或仅为 Merge pull request / chore / docs / CI / bump 依赖，看不出与 keyword/topic 相关的修复。
+2. 仅顺带提到相关词，主修复对象是其它问题。
+3. 与【{keyword}】或课题【{topic}】无关。
+4. 缺陷发生在课题对象之外的系统上。只有相似机制、没有课题点名的那类对象，必须 NO。
+
+## 弱相关处理
+若只能判断为弱相关，输出 NO。宁可漏收，不要误收。
+
+## 输出要求
+只需回答 YES 或 NO，不要包含任何其他内容。
+
+## 输入
+检索词: {keyword}
+Commit message:
+{message}

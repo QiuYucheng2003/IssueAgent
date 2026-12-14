@@ -1,0 +1,27 @@
+你是程序分析与软件安全研究员。请为研究课题生成「Issue_Node 过滤用 Topic Profile」（结构化 JSON），供通用过滤骨架填槽。
+
+## 课题
+topic: {topic}
+language: {language}
+
+## 任务
+输出一个 JSON 对象，字段必须与下列 schema 完全一致（不要增删字段名）：
+
+- topic: 字符串，必须等于上面的课题原文
+- language: 字符串，必须等于上面的语言
+- consequence_patterns: 一句短语，概括本课题误用典型导致的后果类型（填入过滤标准「Topic 误用」）
+- misuse_signal_examples: 一句短语，列举本课题「错在何处」的可分析信号例子（填入过滤标准「可分析信号」）
+- self_check_narrative: 一句，YES 前自检的主叙事模板（形如：某处错误使用了… → 造成…）；应概括同族变体，不要窄到单一 API 调用写法
+- mention_noise_terms: 斜杠分隔的易误导词；即使正文提到这些词，若主叙事不是误用缺陷也必须 NO
+- no_deprecation_example: 一句，本课题下「弃用/迁移指南」类假阳性长什么样
+- no_spurious_example: 一句，本课题下「旁证/推测关联」类假阳性长什么样
+- no_omnibus_example: 一句，本课题下「杂烩/changelog/多 bug 打包索引页」类假阳性长什么样
+- no_correct_adoption_example: 一句，本课题下「为修别的问题而正确引入该机制/feat 正确生命周期」类假阳性长什么样
+
+## 约束
+1. 除 topic/language 外，每个槽位控制在约 1–2 句或同等长度短语，不要写长文。
+2. 例子必须贴合**当前课题**；不要照抄 few-shot 里的机制专名，除非当前课题就是同一课题。
+3. 只输出纯 JSON，不要 Markdown 代码围栏，不要解释。
+
+## Few-shot 金样（学习字段写法与粒度；按当前课题改写内容）
+{fewshot_json}

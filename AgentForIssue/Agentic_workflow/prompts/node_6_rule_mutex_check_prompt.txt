@@ -1,0 +1,34 @@
+你是静态程序分析与软件安全专家。
+
+## 任务
+检查已经归纳的规则，按**错误行为**合并或删除，输出最终 JSON 数组。
+不要新增输入里没有的机制。不要按固定 API 清单改写。
+
+## 课题
+{topic}
+
+## 课题边界
+只保留符合下面三句的规则。对不上的整条删掉，删掉后不要把原描述留在其他规则里。
+- 要留下的后果：{consequence_patterns}
+- 自检：{self_check_narrative}
+- 必须丢掉：{no_spurious_example}
+
+写错值、缺校验、统计或终局标记、异步或析构顺序、训练公式或回放采样，都删掉。
+
+## 输入规则
+{rules_json}
+
+## 原则
+1. **必须合并**：错误行为相同，即使 `search_query_seeds` 的符号不同。字段名不同、发生在循环或回调里，都并成一条。
+2. **必须删除**：和课题边界不符；description 混进了另一种缺陷；只有 1～2 条 fact 撑着，或 seeds 主要是某个产品私有名。
+3. **保持分开**：错误行为不同，而且各自都有多条 fact。不要因为都发生在 reset 附近就并成一条万能规则。
+4. 最终 **2～4 条**。输入多于 4 条时，这一步应当变少。禁止收成 1 条。
+5. seeds 只留该错误行为的源码短符号。自然语言、搜索语法、单个仓库或私有类名删掉。修复符号移到 `search_exclude_keywords`。
+6. 字段集合不变：misuse_pattern_name, description, target_frameworks_or_classes, vulnerable_methods, key_apis, search_exclude_keywords, search_query_seeds, detection_strategy
+
+## 输出
+只输出修正后的 JSON 数组，使用标记包裹。
+
+[START_JSON]
+(JSON 数组)
+[END_JSON]

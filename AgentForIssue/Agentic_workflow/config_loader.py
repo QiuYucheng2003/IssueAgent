@@ -1,14 +1,101 @@
 import os
-import yaml
+import socket
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
+
+import yaml
 
 _config_cache: Optional[Dict[str, Any]] = None
 _config_dir: str = os.path.dirname(os.path.abspath(__file__))
 _config_path: str = os.path.join(_config_dir, "config.yaml")
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+_applied_proxy: Optional[str] = None
+
+
+def _proxy_reachable(proxy: str, timeout: float = 1.0) -> bool:
+    parsed = urlparse(proxy)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port
+    if not port:
+        return False
+    sock = socket.socket()
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def apply_network_proxy(config: Optional[Dict[str, Any]] = None) -> str:
+    """
+    用 config.yaml 的 github.proxy 覆盖进程代理环境变量。
+    Cursor 终端常注入已失效的 127.0.0.1:58364，requests 会优先走它而不是 Clash。
+    """
+    global _applied_proxy
+    cfg = config if config is not None else _config_cache
+    if cfg is None:
+        return str((load_config().get("github") or {}).get("proxy") or "").strip()
+    proxy = str((cfg.get("github") or {}).get("proxy") or "").strip()
+    if not proxy:
+        return ""
+    for key in _PROXY_ENV_KEYS:
+        os.environ[key] = proxy
+    if proxy == _applied_proxy:
+        return proxy
+    _applied_proxy = proxy
+    if _proxy_reachable(proxy):
+        print(f"🌐 已改走 Clash 代理: {proxy}")
+    else:
+        print(
+            f"⚠️ 已设置代理 {proxy}，但端口连不上。"
+            "请确认 Clash Verge 已开且 mixed-port 是 7897"
+        )
+    return proxy
+
+
+def get_requests_proxies() -> Optional[Dict[str, str]]:
+    """给 requests 显式传入的 proxies，避免仍误用 Cursor 注入的环境变量。"""
+    proxy = str(get_github_config().get("proxy") or "").strip()
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """用本地配置覆盖公开配置。字典逐层合并，其它值直接替换。"""
+    merged = dict(base)
+    for key, value in override.items():
+        # 本地文件里的空字符串表示「没填」，不要盖掉 config.yaml 里的默认值。
+        if value == "":
+            continue
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(current, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _load_yaml(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"配置文件必须是映射: {path}")
+    return data
 
 
 def load_config(config_path: str = None) -> Dict[str, Any]:
-    """加载配置文件，支持缓存"""
+    """加载 config.yaml，若存在 config.local.yaml 则覆盖同名字段。"""
     global _config_cache
     if _config_cache is not None:
         return _config_cache
@@ -17,9 +104,12 @@ def load_config(config_path: str = None) -> Dict[str, Any]:
     if not os.path.exists(path):
         raise FileNotFoundError(f"配置文件不存在: {path}")
 
-    with open(path, "r", encoding="utf-8") as f:
-        _config_cache = yaml.safe_load(f)
+    _config_cache = _load_yaml(path)
+    local_path = os.path.join(os.path.dirname(path), "config.local.yaml")
+    if os.path.isfile(local_path):
+        _config_cache = _deep_merge(_config_cache, _load_yaml(local_path))
 
+    apply_network_proxy(_config_cache)
     return _config_cache
 
 
@@ -45,14 +135,25 @@ def get_github_config() -> Dict[str, Any]:
     return load_config().get("github", {})
 
 
+def _secret_from_env_or_config(env_name: str, config_value: Any) -> str:
+    """环境变量优先。配置里的空值和变量名占位符不当成钥匙。"""
+    env_value = os.environ.get(env_name, "").strip()
+    if env_value:
+        return env_value
+    value = str(config_value or "").strip()
+    if value in {"", env_name}:
+        return ""
+    return value
+
+
 def get_llm_api_key() -> str:
-    """从 config.yaml llm.api_key 读取 API Key"""
-    return str(get_llm_config().get("api_key", "")).strip()
+    """优先 DEEPSEEK_API_KEY，其次 config.local.yaml，最后 config.yaml。"""
+    return _secret_from_env_or_config("DEEPSEEK_API_KEY", get_llm_config().get("api_key", ""))
 
 
 def get_github_token() -> str:
-    """从 config.yaml github.token 读取 GitHub Token"""
-    return str(get_github_config().get("token", "")).strip()
+    """优先 GITHUB_TOKEN，其次 config.local.yaml，最后 config.yaml。"""
+    return _secret_from_env_or_config("GITHUB_TOKEN", get_github_config().get("token", ""))
 
 
 def get_node_config(node_name: str) -> Dict[str, Any]:
@@ -82,13 +183,31 @@ def get_language_stdlib_path_markers(language: str) -> list:
     return [str(x).strip() for x in markers if str(x).strip()]
 
 
+def get_project_root() -> str:
+    """仓库根目录。代码在其中的 Agentic_workflow。"""
+    return os.path.dirname(_config_dir)
+
+
+def get_results_dir() -> str:
+    """当前课题的结果目录。换课题只改 config.yaml 的 defaults.results_dir。"""
+    raw = str(get_default("results_dir", "") or "").strip()
+    if not raw:
+        return _config_dir
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    return os.path.normpath(os.path.join(get_project_root(), raw))
+
+
 def get_base_dir() -> str:
-    """获取项目根目录"""
-    return _config_dir
+    """节点产物目录，和当前课题的结果目录相同。"""
+    return get_results_dir()
 
 
 def get_prompts_dir() -> str:
-    """获取 prompts 目录"""
+    """优先用课题目录里的 prompts，没有则用引擎自带的那一份。"""
+    topic_prompts = os.path.join(get_results_dir(), "prompts")
+    if os.path.isdir(topic_prompts):
+        return topic_prompts
     return os.path.join(_config_dir, "prompts")
 
 

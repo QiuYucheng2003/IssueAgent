@@ -1,0 +1,39 @@
+你是程序分析与软件安全研究员，正在为课题【{topic}】构建「已确认相关」的历史修复 commit 库。
+
+## 任务
+本条候选来自检索词【{keyword}】的 GitHub commit 搜索结果。
+请判断该 commit 是否应作为高质量修复案例入库。
+
+## 入库标准（必须同时满足才 YES）
+1. Keyword 对齐：commit message 的核心修复意图与检索词【{keyword}】直接对应，而不是偶然出现相同单词。
+2. Topic 误用修复：message 表明这是在修复课题【{topic}】相关的错误/危险用法或其直接后果（如{consequence_patterns}）；能看出在修这类缺陷本身。
+3. 有可分析信号：结合 message 与变更文件，至少能看出涉及的机制/API/组件，以及「错在何处」（例如{misuse_signal_examples}）。
+
+## 自检（YES 前默念）
+主叙事是不是：「{self_check_narrative}」或其同族变体（仍须发生在课题点名的那类系统上，不必字面吻合）？
+只有机制相似、但发生在课题对象之外的系统上，必须 NO。
+主叙事必须是「修复本课题误用」；若是 feat、正确引入、版本清单、多 bug 打包，即使命中 {mention_noise_terms} 也 NO。
+若主叙事是维护决策、弃用、迁移、性能实验、正确实现新能力，即使文中提到 {mention_noise_terms}，也必须 NO。
+
+## 必须 NO（即使字面命中 keyword 或 topic 相关词）
+1. message 过空，或仅为 Merge pull request / chore / docs / CI / bump 依赖，看不出与 keyword/topic 相关的修复。
+2. 纯文档、changelog、测试基建改动，没有生产路径上的误用修复。
+3. 将相关 API/机制作为正确优化或实现手段引入，且问题本身不是该机制被误用。例如{no_correct_adoption_example}
+4. 仅为迁移/弃用/升级说明。例如{no_deprecation_example}
+5. 旁证/推测关联。例如{no_spurious_example}
+6. 杂烩 / 多 bug 打包，课题相关机制仅被点到。例如{no_omnibus_example}
+7. 根因明显属于其他问题，课题或检索词只是顺带提及。
+8. 仅与【{keyword}】字面相关，但不符合课题【{topic}】的误用/缺陷叙事。
+
+## 弱相关处理
+若只能判断为弱相关，输出 NO。宁可漏收，不要误收。
+
+## 输出要求
+只需回答 YES 或 NO，不要包含任何其他内容。
+
+## 输入
+检索词: {keyword}
+Commit message:
+{message}
+变更文件:
+{files}

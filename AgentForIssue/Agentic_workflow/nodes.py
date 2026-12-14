@@ -2,10 +2,12 @@ import argparse
 import base64
 import glob
 import hashlib
+import heapq
 import json
 import math
 import os
 import re
+import shutil
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -15,13 +17,17 @@ from typing import Any, Dict, List, Tuple
 from github import Auth, Github, GithubException
 from openai import OpenAI
 
+try:
+    from topic_pack import ensure_topic_pack, prompt_fields
+except ImportError:
+    from Agentic_workflow.topic_pack import ensure_topic_pack, prompt_fields
 from config_loader import (
     get_config, get_llm_config, get_github_config, get_node_config,
     get_extension, get_base_dir, get_prompts_dir, get_default,
     get_node_llm_max_tokens, get_node_sleep, get_node_max_code_chars,
     get_github_timeout, get_http_timeout,
     reload_config, get_llm_api_key, get_github_token,
-    get_language_stdlib_path_markers,
+    get_language_stdlib_path_markers, get_requests_proxies,
 )
 
 BASE_DIR = get_base_dir()
@@ -52,12 +58,15 @@ NODE_1_REQUIRED_SLOTS = (
 NODE_2_RESULT_FILE = os.path.join(BASE_DIR, "node_2_result.json")
 NODE_3_SOURCE_DIR = os.path.join(BASE_DIR, "node_3_source_code")
 NODE_4_COMMITS_FILE = os.path.join(BASE_DIR, "node_4_commits.jsonl")
+NODE_4_COMMITS_SEARCH_FILE = os.path.join(BASE_DIR, "node_4_commits_search.jsonl")
+NODE_4_COMMITS_FINAL_FILE = os.path.join(BASE_DIR, "node_4_commits_final.jsonl")
 NODE_4_REPORT_FILE = os.path.join(BASE_DIR, "node_4_report.md")
 NODE_4_SOURCE_DIR = os.path.join(BASE_DIR, "node_4_source_code")
 
 NODE_5_CASE_FACTS_JSONL = os.path.join(BASE_DIR, "node_5_case_facts.jsonl")
 NODE_6_RULES_JSON = os.path.join(BASE_DIR, "node_6_rules.json")
 NODE_7_TOPIC_FILTERS_FILE = os.path.join(BASE_DIR, "node_7_topic_filters.json")
+NODE_7_SCOPE_FILE = os.path.join(BASE_DIR, "node_7_search_scope.json")
 
 NODE_7_PATHS = {
     "rules": NODE_6_RULES_JSON,
@@ -75,6 +84,37 @@ NODE_9_PATHS = {
     "report": os.path.join(BASE_DIR, "node_9_verification_report.md"),
 }
 NODE_SUMMARY_FILE = os.path.join(BASE_DIR, "node_summary.md")
+TOPIC_REPOS_FILE = os.path.join(BASE_DIR, "topic_repos.jsonl")
+TOPIC_SEED_FILE = os.path.join(BASE_DIR, "topic_seed_issues.txt")
+_TOPIC_TAG_SKIP = {
+    "python",
+    "javascript",
+    "typescript",
+    "java",
+    "go",
+    "rust",
+    "cpp",
+    "c",
+    "ruby",
+    "php",
+    "swift",
+    "kotlin",
+    "csharp",
+    "hacktoberfest",
+    "good-first-issue",
+}
+_TOPIC_NAME_SKIP = {"awesome", "tutorial", "course", "demo", "book", "learn"}
+_TOPIC_CONTENT_SKIP = {
+    "awesome",
+    "tutorial",
+    "course",
+    "demo",
+    "book",
+    "education",
+    "teaching",
+    "educational",
+}
+_TOPIC_REPO_FILTER = "3"
 
 def _resolve_under_base(name: str, default_name: str) -> str:
     token = str(name or "").strip() or default_name
@@ -88,13 +128,331 @@ def _node7_rules_path() -> str:
         "node_6_rules.json",
     )
 
-def _node7_candidates_stem() -> str:
-    """
-    候选 jsonl 前缀。默认 node_7 → node_7_mode{N}_candidates.jsonl。
-    """
+def _default_node7_candidates_stem() -> str:
     cfg = get_node_config("node_7") or {}
     stem = str(cfg.get("candidates_stem") or "node_7").strip()
     return stem or "node_7"
+
+
+def _load_node7_search_scope() -> dict[str, Any]:
+    if not os.path.isfile(NODE_7_SCOPE_FILE):
+        return {}
+    try:
+        raw = _load_json(NODE_7_SCOPE_FILE)
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_node7_search_scope(scope: str, stem: str) -> None:
+    payload = {
+        "search_scope": scope,
+        "candidates_stem": stem,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(NODE_7_SCOPE_FILE, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def _node7_candidates_stem() -> str:
+    """
+    候选 jsonl 前缀。默认 node_7 → node_7_mode{N}_candidates.jsonl。
+    菜单 7/8/11/9 选定范围后写入 node_7_search_scope.json。
+    """
+    saved = str(_load_node7_search_scope().get("candidates_stem") or "").strip()
+    if saved:
+        return saved
+    return _default_node7_candidates_stem()
+
+
+def _normalize_node7_search_scope(raw: Any) -> str:
+    token = str(raw or "").strip().lower().replace("-", "_")
+    if token in {"android", "android_app", "androidapp"}:
+        return "android_app"
+    if token in {"jdk", "jdk_local", "jdklocal", "local_jdk"}:
+        return "jdk_local"
+    return "best_match"
+
+
+def _search_scope_label(scope: str | None) -> str:
+    scope = _normalize_node7_search_scope(scope)
+    if scope == "android_app":
+        return "Android 应用定向"
+    if scope == "jdk_local":
+        return "本地 JDK 源码"
+    return "GitHub best match"
+
+
+def _stem_for_search_scope(scope: str | None) -> str:
+    scope = _normalize_node7_search_scope(scope)
+    if scope == "android_app":
+        stem = str(_node7_android_config().get("candidates_stem") or "node_7_android").strip()
+        return stem or "node_7_android"
+    if scope == "jdk_local":
+        stem = str(_node7_jdk_config().get("candidates_stem") or "node_7_jdk").strip()
+        return stem or "node_7_jdk"
+    repo_stem = _repo_mode_stem()
+    if repo_stem:
+        return repo_stem
+    return _default_node7_candidates_stem()
+
+
+def _activate_search_scope(scope: str | None) -> tuple[str, str]:
+    """选定搜索范围，写入 node_7_search_scope.json，返回 (scope, stem)。"""
+    scope = _normalize_node7_search_scope(scope)
+    stem = _stem_for_search_scope(scope)
+    _save_node7_search_scope(scope, stem)
+    return scope, stem
+
+
+def _node9_output_paths(candidates_stem: str | None = None) -> dict[str, str]:
+    """
+    node_7 → node_9_verified.jsonl / node_9_verification_report.md
+    node_7_android → node_9_android_verified.jsonl / node_9_android_verification_report.md
+    """
+    stem = _strip_candidates_mode_suffix(candidates_stem or _node7_candidates_stem())
+    if stem == "node_7":
+        return {
+            "verified": os.path.join(BASE_DIR, "node_9_verified.jsonl"),
+            "report": os.path.join(BASE_DIR, "node_9_verification_report.md"),
+        }
+    suffix = stem[len("node_7_") :] if stem.startswith("node_7_") else stem
+    return {
+        "verified": os.path.join(BASE_DIR, f"node_9_{suffix}_verified.jsonl"),
+        "report": os.path.join(BASE_DIR, f"node_9_{suffix}_verification_report.md"),
+    }
+
+
+def _node7_android_config() -> dict[str, Any]:
+    cfg = get_node_config("node_7") or {}
+    raw = cfg.get("android_app") or {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _node7_jdk_config() -> dict[str, Any]:
+    cfg = get_node_config("node_7") or {}
+    raw = cfg.get("jdk_local") or {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+_JDK_DEFAULT_INCLUDE_GLOBS = [
+    "jdk/src/**/native/**/*.c",
+    "jdk/src/**/native/**/*.cpp",
+    "jdk/src/**/native/**/*.cc",
+    "src/**/native/**/*.c",
+    "src/**/native/**/*.cpp",
+    "src/**/native/**/*.cc",
+]
+_JDK_DEFAULT_EXCLUDE_DIRS = ["hotspot", "test", "tests"]
+_JDK_INDEX_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _jdk_target_api_names(pattern: dict[str, Any]) -> list[str]:
+    """规则 key_apis 去掉清理 API，只拿创建/注册点做本地索引。"""
+    excluded: set[str] = set()
+    for raw in pattern.get("search_exclude_keywords") or []:
+        name = str(raw).strip().split(".")[-1].strip()
+        if name:
+            excluded.add(name)
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in _pattern_key_apis(pattern):
+        name = str(raw).strip().split(".")[-1].strip()
+        if not name or name in excluded or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _jdk_path_excluded(rel: str, excluded_dirs: set[str]) -> bool:
+    parts = [part.lower() for part in rel.replace("\\", "/").split("/") if part and part != "."]
+    return any(part in excluded_dirs for part in parts)
+
+
+def _iter_jdk_native_files(
+    root: str,
+    include_globs: list[str],
+    excluded_dirs: set[str],
+) -> list[str]:
+    from pathlib import Path
+
+    base = Path(root)
+    base_resolved = base.resolve()
+    seen: set[str] = set()
+    files: list[str] = []
+    for pattern in include_globs:
+        for path in base.glob(pattern):
+            if not path.is_file():
+                continue
+            resolved = path.resolve()
+            try:
+                rel = resolved.relative_to(base_resolved).as_posix()
+            except ValueError:
+                continue
+            if _jdk_path_excluded(rel, excluded_dirs):
+                continue
+            full = str(resolved)
+            if full in seen:
+                continue
+            seen.add(full)
+            files.append(full)
+    files.sort()
+    return files
+
+
+def index_jdk_local_candidates() -> Dict[str, Any]:
+    """
+    扫描 jdk_local.source_root 下的类库 native，按规则写成
+    {candidates_stem}_modeN_candidates.jsonl。
+    只覆盖 node_7_jdk_*，不读、不写原来的和 Android 的候选文件。
+    """
+    cfg = _node7_jdk_config()
+    root = str(cfg.get("source_root") or "").strip()
+    if not root or not os.path.isdir(root):
+        shown = root or "(未配置 workflow.node_7.jdk_local.source_root)"
+        return {
+            "success": False,
+            "error": f"本地 JDK 源码根不存在: {shown}",
+            "search_scope": "jdk_local",
+        }
+    root = os.path.abspath(root)
+    include_globs = _str_list_from(cfg.get("include_globs"), default=_JDK_DEFAULT_INCLUDE_GLOBS)
+    if not include_globs:
+        include_globs = list(_JDK_DEFAULT_INCLUDE_GLOBS)
+    excluded = {
+        str(item).strip().lower()
+        for item in _str_list_from(cfg.get("exclude_dir_names"), default=_JDK_DEFAULT_EXCLUDE_DIRS)
+        if str(item).strip()
+    }
+    stem = str(cfg.get("candidates_stem") or "node_7_jdk").strip() or "node_7_jdk"
+    patterns = [item for item in _load_node6_patterns() if isinstance(item, dict)]
+    if not patterns:
+        return {"success": False, "error": "未读到 node_6 规则", "search_scope": "jdk_local"}
+
+    print(f"\n{'=' * 60}")
+    print("📂 本地 JDK 索引 | 只扫类库 native，不下载")
+    print(f"{'=' * 60}")
+    print(f"📋 源码根: {root}")
+    print(f"📋 候选前缀: {stem}_modeN_candidates.jsonl")
+
+    files = _iter_jdk_native_files(root, include_globs, excluded)
+    print(f"📋 native 文件: {len(files)}（已排除 {sorted(excluded) or '无'}）")
+    repo_name = os.path.basename(root.rstrip(os.sep)) or "jdk"
+    repository = f"openjdk/{repo_name}"
+
+    compiled: list[tuple[int, dict[str, Any], Any, list[str]]] = []
+    for idx, pattern in enumerate(patterns, start=1):
+        names = _jdk_target_api_names(pattern)
+        matcher = None
+        if names:
+            matcher = re.compile("|".join(r"\b" + re.escape(name) + r"\b" for name in names))
+        compiled.append((idx, pattern, matcher, names))
+
+    buckets: dict[int, list[dict[str, Any]]] = {idx: [] for idx, _pattern, _matcher, _names in compiled}
+    scanned = 0
+    for full in files:
+        try:
+            if os.path.getsize(full) > _JDK_INDEX_MAX_BYTES:
+                continue
+        except OSError:
+            continue
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        scanned += 1
+        rel = os.path.relpath(full, root).replace("\\", "/")
+        for idx, pattern, matcher, _names in compiled:
+            if matcher is None:
+                continue
+            found: list[str] = []
+            seen_name: set[str] = set()
+            for match in matcher.finditer(text):
+                name = match.group(0)
+                if name in seen_name:
+                    continue
+                seen_name.add(name)
+                found.append(name)
+            if not found:
+                continue
+            row = {
+                "repository": repository,
+                "repository_stars": 0,
+                "repository_forks": 0,
+                "repository_updated_at": "",
+                "file_path": rel,
+                "file_url": "",
+                "query": f"local:{repo_name}",
+                "code_snippet": "",
+                "known_issue_hits": [],
+                "local_source_path": full,
+                "local_source_dir": os.path.dirname(full),
+                "source_code": True,
+                "native_fetch_done": True,
+                "matched_apis": found,
+            }
+            row.update(_candidate_pattern_metadata(pattern, idx))
+            buckets[idx].append(row)
+
+    outputs: list[str] = []
+    counts: list[dict[str, Any]] = []
+    for idx, pattern, _matcher, _names in compiled:
+        out_path = _node7_mode_candidates_path(idx, stem)
+        rows = buckets.get(idx) or []
+        with open(out_path, "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        outputs.append(out_path)
+        counts.append(
+            {
+                "pattern_index": idx,
+                "pattern_name": str(pattern.get("misuse_pattern_name") or ""),
+                "candidates": len(rows),
+                "file": out_path,
+            }
+        )
+        print(f"💾 {os.path.basename(out_path)}: {len(rows)} 个文件")
+
+    return {
+        "success": True,
+        "search_scope": "jdk_local",
+        "candidates_stem": stem,
+        "source_root": root,
+        "native_files": len(files),
+        "scanned": scanned,
+        "output_files": outputs,
+        "per_mode": counts,
+    }
+
+
+def _strip_candidates_mode_suffix(stem: str) -> str:
+    base = os.path.splitext(os.path.basename(stem or ""))[0]
+    m = re.match(r"^(.*)_mode\d+_candidates$", base)
+    return m.group(1) if m else (base or "node_7")
+
+
+def _node11_extract_prefix(candidates_stem: str | None = None) -> str:
+    """
+    node_7 → node_11
+    node_7_android → node_11_android
+    避免 Android 抽取覆盖原 node_11_modeN_extract.jsonl。
+    """
+    stem = _strip_candidates_mode_suffix(candidates_stem or _node7_candidates_stem())
+    if stem == "node_7":
+        return "node_11"
+    if stem.startswith("node_7_"):
+        return "node_11_" + stem[len("node_7_") :]
+    return "node_11_" + stem
+
+
+def _node11_extract_path_from_candidates_file(candidates_file: str) -> str:
+    stem = os.path.splitext(os.path.basename(candidates_file or ""))[0]
+    idx = _pattern_index_from_candidates_stem(stem) or 1
+    prefix = _node11_extract_prefix(stem)
+    return os.path.join(BASE_DIR, f"{prefix}_mode{idx}_extract.jsonl")
 
 def _node7_mode_candidates_path(pattern_index: int, stem: str | None = None) -> str:
     return os.path.join(
@@ -114,11 +472,74 @@ def _list_node7_mode_candidate_files(stem: str | None = None) -> list[str]:
         ),
     )
 
+def _node7_resolve_search_languages(primary: str, kwargs: dict[str, Any] | None = None) -> list[str]:
+    """
+    Node 7 实际搜索语言列表。只读 node_7.search_languages，不改 defaults.language。
+    空 / 未配置 → 退回 primary（通常是 defaults.language）。
+    """
+    node7_cfg = get_node_config("node_7") or {}
+    raw = None
+    if kwargs is not None and kwargs.get("search_languages") is not None:
+        raw = kwargs.get("search_languages")
+    else:
+        raw = node7_cfg.get("search_languages")
+    if isinstance(raw, str) and raw.strip():
+        raw = [raw]
+    langs: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            token = str(item).strip()
+            if token and token not in langs:
+                langs.append(token)
+    if langs:
+        return langs
+    fallback = (primary or "").strip() or "Java"
+    return [fallback]
+
+
+def _github_code_search_language(language: str) -> str:
+    """GitHub Code Search 的 language: 片段；C++ 等含特殊字符时加引号。"""
+    lang = (language or "").strip()
+    if not lang:
+        return ""
+    if re.search(r"[^\w]", lang):
+        return f'language:"{lang}"'
+    return f"language:{lang}"
+
+
+def _adapt_seed_for_search_language(seed: str, language: str) -> list[str]:
+    """
+    按搜索语言改写种子。C/C++ 把 Type.method 拆成 Type->method 和 method；
+    其他语言（Java/Python 等）原样。不绑定具体课题 API。
+    """
+    s = (seed or "").strip()
+    if not s:
+        return []
+    if language in ("C", "C++"):
+        match = re.fullmatch(r"([A-Za-z_][\w]*)\.([A-Za-z_][\w]*)", s)
+        if match:
+            typ, meth = match.group(1), match.group(2)
+            return _unique([f"{typ}->{meth}", meth])
+    return [s]
+
+
+def _str_list_from(*raws: Any, default: list[str] | None = None) -> list[str]:
+    for raw in raws:
+        if raw is None:
+            continue
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        return []
+    return list(default or [])
+
+
 @dataclass
 class Node7Config:
     language: str
+    search_languages: list[str]
     max_queries: int
     llm_expand_queries: int
+    hits_per_query: int
     max_per_query: int
     context_lines: int
     sleep: float
@@ -126,6 +547,9 @@ class Node7Config:
     path_exclude_substrings: list[str]
     filename_exclude_suffixes: list[str]
     repo_exclude_substrings: list[str]
+    path_include_substrings: list[str]
+    query_path_qualifiers: list[str]
+    search_scope: str
     false_friend_terms: list[str]
     real_api_evidence: list[str]
     definition_basenames: list[str]
@@ -142,21 +566,80 @@ class Node7Config:
     def from_params(cls, **kwargs) -> "Node7Config":
         node7_cfg = get_node_config("node_7")
         # candidates_per_mode 已废弃（方案 A）：即使旧调用方传入也忽略
+        kwargs = dict(kwargs)
+        scope = _normalize_node7_search_scope(
+            kwargs.get("search_scope", node7_cfg.get("search_scope"))
+        )
+        android_cfg = _node7_android_config()
+        jdk_cfg = _node7_jdk_config()
+        if scope == "android_app":
+            kwargs["search_scope"] = "android_app"
+            kwargs["candidates_stem"] = str(
+                android_cfg.get("candidates_stem") or "node_7_android"
+            ).strip() or "node_7_android"
+            if android_cfg.get("min_stars") is not None:
+                kwargs["min_stars"] = android_cfg.get("min_stars")
+            if android_cfg.get("search_languages") is not None:
+                kwargs["search_languages"] = android_cfg.get("search_languages")
+            if android_cfg.get("max_queries") is not None:
+                kwargs["max_queries"] = android_cfg.get("max_queries")
+            if android_cfg.get("llm_expand_queries") is not None:
+                kwargs["llm_expand_queries"] = android_cfg.get("llm_expand_queries")
+            extra_repo = android_cfg.get("repo_exclude_substrings") or []
+            if extra_repo:
+                merged = _str_list_from(
+                    kwargs.get("repo_exclude_substrings"),
+                    node7_cfg.get("repo_exclude_substrings"),
+                    default=[],
+                )
+                for item in extra_repo:
+                    token = str(item).strip()
+                    if token and token not in merged:
+                        merged.append(token)
+                kwargs["repo_exclude_substrings"] = merged
+        elif scope == "jdk_local":
+            kwargs["search_scope"] = "jdk_local"
+            kwargs["candidates_stem"] = (
+                str(jdk_cfg.get("candidates_stem") or "node_7_jdk").strip() or "node_7_jdk"
+            )
 
         def _str_list(key: str, default: list[str] | None = None) -> list[str]:
             if key in kwargs and kwargs[key] is not None:
                 raw = kwargs[key]
             else:
                 raw = node7_cfg.get(key, default or [])
-            if not isinstance(raw, list):
-                return list(default or [])
-            return [str(x).strip() for x in raw if str(x).strip()]
+            return _str_list_from(raw, default=default)
 
+        if scope == "android_app":
+            path_include = _str_list_from(
+                kwargs.get("path_include_substrings"),
+                android_cfg.get("path_include_substrings"),
+                default=[],
+            )
+            path_qualifiers = _str_list_from(
+                kwargs.get("query_path_qualifiers"),
+                android_cfg.get("query_path_qualifiers"),
+                default=[],
+            )
+        else:
+            path_include = _str_list_from(kwargs.get("path_include_substrings"), default=[])
+            path_qualifiers = _str_list_from(
+                kwargs.get("query_path_qualifiers"), default=[]
+            )
+
+        primary_language = str(
+            kwargs.get("language", _config.get("defaults", {}).get("language", "Java"))
+        )
         return cls(
-            language=kwargs.get("language", _config.get("defaults", {}).get("language", "Java")),
+            language=primary_language,
+            search_languages=_node7_resolve_search_languages(primary_language, kwargs),
             max_queries=kwargs.get("max_queries", node7_cfg.get("max_queries", 20)),
             llm_expand_queries=kwargs.get(
                 "llm_expand_queries", node7_cfg.get("llm_expand_queries", 5)
+            ),
+            hits_per_query=max(
+                1,
+                int(kwargs.get("hits_per_query", node7_cfg.get("hits_per_query", 1))),
             ),
             max_per_query=kwargs.get("max_per_query", node7_cfg.get("max_per_query", 100)),
             context_lines=kwargs.get("context_lines", node7_cfg.get("context_lines", 45)),
@@ -165,6 +648,9 @@ class Node7Config:
             path_exclude_substrings=_str_list("path_exclude_substrings"),
             filename_exclude_suffixes=_str_list("filename_exclude_suffixes"),
             repo_exclude_substrings=_str_list("repo_exclude_substrings"),
+            path_include_substrings=path_include,
+            query_path_qualifiers=path_qualifiers,
+            search_scope=scope,
             # 课题相关列表不从 config.yaml 读取：由 topic + language + rules 自动生成
             false_friend_terms=[],
             real_api_evidence=[],
@@ -208,6 +694,7 @@ class Node9Config:
     model: str
     base_url: str
     max_code_chars: int
+    resume: bool = True
 
     @classmethod
     def from_params(cls, **kwargs) -> "Node9Config":
@@ -220,6 +707,7 @@ class Node9Config:
             model=kwargs.get("model", _llm_cfg.get("model", "deepseek-v4-pro")),
             base_url=kwargs.get("base_url", _llm_cfg.get("base_url", "https://api.deepseek.com/v1")),
             max_code_chars=kwargs.get("max_code_chars", node9_cfg.get("max_code_chars", 8000)),
+            resume=bool(kwargs.get("resume", node9_cfg.get("resume", True))),
         )
 
     def validate(self) -> None:
@@ -435,6 +923,7 @@ class CodeCandidate:
     vulnerable_methods: list[str] = field(default_factory=list)
     key_apis: list[str] = field(default_factory=list)
     detection_strategy: str = ""
+    search_language: str = ""
 
 @dataclass
 class Finding:
@@ -471,6 +960,177 @@ class VerifiedFinding:
     local_source_path: str = ""
     pattern_index: int = 0
     expected_misuse_pattern: str = ""
+    input_mode: str = "sliced"
+    slice_count: int = 0
+    slice_entries: list[str] = field(default_factory=list)
+    extract_status: str = ""
+    verified_at: str = ""
+
+
+def _node11_extract_path(pattern_index: int, candidates_stem: str | None = None) -> str:
+    prefix = _node11_extract_prefix(candidates_stem)
+    return os.path.join(BASE_DIR, f"{prefix}_mode{int(pattern_index)}_extract.jsonl")
+
+
+def _require_node11_extract_files(
+    candidates: list["CodeCandidate"], prefix: str | None = None
+) -> None:
+    needed: dict[int, str] = {}
+    for cand in candidates:
+        idx = int(cand.pattern_index or 0) or _pattern_index_from_candidates_stem(
+            cand.candidates_stem
+        )
+        if idx:
+            needed[idx] = cand.candidates_stem
+    use_prefix = prefix or _node11_extract_prefix()
+    missing = []
+    for idx, stem in sorted(needed.items()):
+        path = os.path.join(BASE_DIR, f"{use_prefix}_mode{int(idx)}_extract.jsonl")
+        if not os.path.isfile(path):
+            missing.append(path)
+    if missing:
+        raise RuntimeError(
+            "未找到 Node 11 切片，请先运行 Extract_Node（菜单 11），不会退回整文件验证:\n"
+            + "\n".join(f"  - {p}" for p in missing)
+        )
+
+
+def _load_node11_extract_index(prefix: str | None = None) -> dict[tuple[int, int], dict]:
+    """(pattern_index, line_no) → 切片记录。prefix 为空时读当前范围的 Node 11。"""
+    index: dict[tuple[int, int], dict] = {}
+    prefix = prefix or _node11_extract_prefix()
+    pattern = re.compile(rf"^{re.escape(prefix)}_mode(\d+)_extract\.jsonl$")
+    for path in sorted(glob.glob(os.path.join(BASE_DIR, f"{prefix}_mode*_extract.jsonl"))):
+        m = pattern.match(os.path.basename(path))
+        if not m:
+            continue
+        idx = int(m.group(1))
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                if not raw.strip():
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    index[(idx, int(rec.get("line_no") or 0))] = rec
+    return index
+
+
+def _format_api_hits(items: list | None) -> str:
+    bits = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        api = str(item.get("api") or "").strip()
+        line = item.get("line")
+        if api and line:
+            bits.append(f"{api}@{line}")
+        elif api:
+            bits.append(api)
+    return ", ".join(bits) if bits else "（无）"
+
+
+def _dedupe_cleanup_else(hints: list[dict]) -> list[dict]:
+    seen: set[tuple] = set()
+    out: list[dict] = []
+    for hint in hints:
+        for item in hint.get("cleanup_else") or []:
+            if not isinstance(item, dict):
+                continue
+            key = (
+                str(item.get("file") or ""),
+                str(item.get("function") or ""),
+                int(item.get("line") or 0),
+                str(item.get("api") or ""),
+            )
+            if key in seen or not key[3]:
+                continue
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+_NODE9_SKIP_TYPES = {"SKIPPED_NO_SLICE"}
+
+
+def _format_slice_pack(hints: list[dict], max_chars: int) -> str:
+    shared = _dedupe_cleanup_else(hints)
+    parts: list[str] = []
+    if shared:
+        parts.append("## 跨函数清理（同目录其它函数中的 Delete，可能与创建点配对）")
+        for item in shared:
+            snip = str(item.get("snippet") or "").strip()
+            line = (
+                f"- {item.get('file')}:{item.get('function')} "
+                f"L{item.get('line')} {item.get('api')}"
+            )
+            if snip:
+                line += f" | {snip}"
+            parts.append(line)
+        parts.append("")
+    for i, hint in enumerate(hints, 1):
+        trunc = "（函数原文已截断）" if hint.get("body_truncated") else ""
+        parts.append(
+            f"### 切片 {i}: {hint.get('entry')} "
+            f"({hint.get('file')} L{hint.get('start_line')}-{hint.get('end_line')}){trunc}"
+        )
+        parts.append(f"- creates: {_format_api_hits(hint.get('creates'))}")
+        parts.append(f"- cleanup_here: {_format_api_hits(hint.get('cleanup_here'))}")
+        if hint.get("reason"):
+            parts.append(f"- reason: {hint.get('reason')}")
+        parts.append("```")
+        parts.append(str(hint.get("body") or "").rstrip())
+        parts.append("```")
+        parts.append("")
+    text = "\n".join(parts).strip()
+    if max_chars and max_chars > 0 and len(text) > max_chars:
+        return text[:max_chars] + "\n/* ... slice pack truncated ... */"
+    return text
+
+
+def _make_verified_finding(
+    candidate: "CodeCandidate",
+    *,
+    rule_name: str,
+    rule_index: int,
+    is_misuse: bool,
+    misuse_type: str,
+    confidence: float,
+    root_cause: str,
+    evidence: list | None = None,
+    suggestion: str = "",
+    slice_count: int = 0,
+    slice_entries: list[str] | None = None,
+    extract_status: str = "",
+) -> VerifiedFinding:
+    return VerifiedFinding(
+        repository=candidate.repository,
+        repository_stars=candidate.repository_stars,
+        repository_forks=candidate.repository_forks,
+        file_path=candidate.file_path,
+        file_url=candidate.file_url,
+        is_misuse=is_misuse,
+        misuse_type=misuse_type,
+        confidence=confidence,
+        root_cause=root_cause,
+        evidence=list(evidence or []),
+        suggestion=suggestion,
+        query=candidate.query,
+        candidates_file=candidate.candidates_file,
+        candidates_stem=candidate.candidates_stem,
+        line_no=candidate.line_no,
+        local_source_path=candidate.local_source_path or "",
+        pattern_index=rule_index,
+        expected_misuse_pattern=rule_name,
+        input_mode="sliced",
+        slice_count=slice_count,
+        slice_entries=list(slice_entries or []),
+        extract_status=extract_status,
+        verified_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
 
 def _load_json(path: str) -> dict[str, Any]:
     if not os.path.exists(path):
@@ -503,6 +1163,89 @@ def _save_jsonl(path: str, items: list[dict]) -> None:
 def _append_jsonl(path: str, item: dict[str, Any]) -> None:
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+
+def _node9_resume_key(stem: str, line_no: int) -> tuple[str, int]:
+    return (str(stem or ""), int(line_no or 0))
+
+
+def _node9_finding_key(finding: VerifiedFinding) -> tuple[str, int]:
+    return _node9_resume_key(finding.candidates_stem, finding.line_no)
+
+
+def _node9_heading(idx: int, finding: VerifiedFinding, is_new: bool) -> str:
+    title = f"### {idx}. {finding.repository}"
+    ts = str(finding.verified_at or "").strip()
+    if ts:
+        title += f" ({ts})"
+    if is_new:
+        title += " 本次新增"
+    return title
+
+
+def _node9_new_index_line(finding: VerifiedFinding) -> str:
+    loc = f"`{finding.candidates_stem}#{finding.line_no}`"
+    ts = str(finding.verified_at or "").strip()
+    when = f"（{ts}）" if ts else ""
+    if finding.misuse_type in _NODE9_SKIP_TYPES:
+        kind = f"未调用 LLM {finding.extract_status or finding.misuse_type}"
+    elif finding.is_misuse:
+        kind = f"确认误用 {finding.misuse_type} {finding.confidence * 100:.1f}%"
+    else:
+        kind = f"排除误报 {finding.misuse_type}"
+    return f"- **{finding.repository}** {loc}{when}: {kind}"
+
+
+def _verified_finding_from_row(row: dict[str, Any]) -> VerifiedFinding:
+    return VerifiedFinding(
+        repository=str(row.get("repository") or ""),
+        repository_stars=int(row.get("repository_stars") or 0),
+        repository_forks=int(row.get("repository_forks") or 0),
+        file_path=str(row.get("file_path") or ""),
+        file_url=str(row.get("file_url") or ""),
+        is_misuse=bool(row.get("is_misuse", False)),
+        misuse_type=str(row.get("misuse_type") or ""),
+        confidence=float(row.get("confidence") or 0.0),
+        root_cause=str(row.get("root_cause") or ""),
+        evidence=list(row.get("evidence") or []),
+        suggestion=str(row.get("suggestion") or ""),
+        query=str(row.get("query") or ""),
+        candidates_file=str(row.get("candidates_file") or ""),
+        candidates_stem=str(row.get("candidates_stem") or ""),
+        line_no=int(row.get("line_no") or 0),
+        local_source_path=str(row.get("local_source_path") or ""),
+        pattern_index=int(row.get("pattern_index") or 0),
+        expected_misuse_pattern=str(row.get("expected_misuse_pattern") or ""),
+        input_mode=str(row.get("input_mode") or "sliced"),
+        slice_count=int(row.get("slice_count") or 0),
+        slice_entries=list(row.get("slice_entries") or []),
+        extract_status=str(row.get("extract_status") or ""),
+        verified_at=str(row.get("verified_at") or ""),
+    )
+
+
+def _load_node9_verified_index(
+    path: str | None = None,
+) -> dict[tuple[str, int], VerifiedFinding]:
+    """已有验证结果，按 (candidates_stem, line_no) 索引；同 key 后写覆盖先写。"""
+    path = path or _node9_output_paths()["verified"]
+    index: dict[tuple[str, int], VerifiedFinding] = {}
+    if not os.path.isfile(path):
+        return index
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            finding = _verified_finding_from_row(row)
+            key = _node9_resume_key(finding.candidates_stem, finding.line_no)
+            if key[1] <= 0:
+                continue
+            index[key] = finding
+    return index
 
 def _write_jsonl(path: str, items: list[dict[str, Any]]) -> None:
     with open(path, "w", encoding="utf-8") as f:
@@ -635,7 +1378,10 @@ def _ensure_code_search_language(query: str, language: str) -> str:
         return ""
     if re.search(r"\blanguage\s*:", q, flags=re.IGNORECASE):
         return q
-    return f"{q} language:{language}"
+    qualifier = _github_code_search_language(language)
+    if not qualifier:
+        return q
+    return f"{q} {qualifier}"
 
 def _ensure_query_required_terms(query: str, terms: list[str]) -> str:
     """
@@ -693,6 +1439,19 @@ def _build_snippet_for_candidate(
             selected.append("...")
         selected.extend(f"{i + 1}: {lines[i]}" for i in range(start, end))
     return "\n".join(selected)
+
+def _node7_path_include_reason(file_path: str, config: "Node7Config") -> str:
+    """Android 定向等：路径必须命中 include 列表之一。空列表=不限制。"""
+    required = [str(x).strip() for x in (config.path_include_substrings or []) if str(x).strip()]
+    if not required:
+        return ""
+    path_norm = "/" + (file_path or "").replace("\\", "/").lower().strip("/") + "/"
+    for sub in required:
+        token = sub.lower().replace("\\", "/").strip("/")
+        if token and f"/{token}/" in path_norm:
+            return ""
+    return "非目标应用路径"
+
 
 def _node7_path_noise_reason(
     file_path: str,
@@ -977,7 +1736,9 @@ def _llm_node7_topic_filters(
     base_prompt = _load_prompt("node_7_topic_filters_prompt.txt")
     if not base_prompt:
         return None
-    prompt = base_prompt.format(
+    fields = _topic_prompt_fields(topic, language)
+    prompt = _format_prompt(
+        base_prompt,
         topic=topic,
         language=language,
         extension=get_extension(language),
@@ -985,6 +1746,7 @@ def _llm_node7_topic_filters(
         key_apis=json.dumps(symbols.get("key_apis") or [], ensure_ascii=False),
         seeds=json.dumps(symbols.get("seeds") or [], ensure_ascii=False),
         fallback_json=json.dumps(fallback, ensure_ascii=False, indent=2),
+        **fields,
     )
     try:
         response = llm_client.chat.completions.create(
@@ -1056,6 +1818,9 @@ def _node7_reject_reason(
     """写入前统一过滤；返回跳过原因，空串=保留。"""
     if config.min_stars > 0 and stars < config.min_stars:
         return f"stars<{config.min_stars}({stars})"
+    reason = _node7_path_include_reason(file_path, config)
+    if reason:
+        return reason
     reason = _node7_path_noise_reason(file_path, repository, config)
     if reason:
         return reason
@@ -1127,8 +1892,11 @@ def _build_node7_queries(
     返回: (最终 queries, seed_queries, llm_expanded_queries)
     """
     raw_seeds = pattern.get("search_query_seeds") or []
+    adapted_seeds: list[str] = []
+    for seed in raw_seeds:
+        adapted_seeds.extend(_adapt_seed_for_search_language(str(seed), config.language))
     seed_queries = _normalize_code_search_queries(
-        raw_seeds, config.language, config.query_required_terms
+        adapted_seeds, config.language, config.query_required_terms
     )
 
     if not seed_queries:
@@ -1192,7 +1960,58 @@ def _build_node7_queries(
             llm_expanded = []
 
     queries = _unique(seed_queries + llm_expanded)[: config.max_queries]
+    if config.query_path_qualifiers:
+        queries = _expand_queries_with_paths(
+            queries, config.query_path_qualifiers, config.max_queries
+        )
     return queries, seed_queries, llm_expanded
+
+
+def _query_has_path_qualifier(query: str) -> bool:
+    return bool(re.search(r"\bpath\s*:", query or "", flags=re.IGNORECASE))
+
+
+def _strip_path_qualifiers(query: str) -> str:
+    q = re.sub(r"\bpath\s*:\s*[^\s]+", " ", query or "", flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def _attach_path_qualifier(query: str, path: str) -> str:
+    q = (query or "").strip()
+    token = (path or "").strip().strip("/")
+    if not q or not token:
+        return q
+    if re.search(rf"\bpath\s*:\s*{re.escape(token)}\b", q, flags=re.IGNORECASE):
+        return q
+    return f"{q} path:{token}"
+
+
+def _expand_queries_with_paths(
+    queries: list[str],
+    paths: list[str],
+    max_queries: int,
+) -> list[str]:
+    """每条 query 配上 path: 限定；GitHub 不支持 OR，所以拆成多条。"""
+    tokens = [str(p).strip().strip("/") for p in (paths or []) if str(p).strip()]
+    if not tokens:
+        return list(queries or [])
+    out: list[str] = []
+    seen: set[str] = set()
+    cap = max(1, int(max_queries or 0) or len(queries) * len(tokens))
+    for query in queries or []:
+        base = _strip_path_qualifiers(query)
+        if not base:
+            continue
+        for path in tokens:
+            cleaned = _sanitize_code_search_query(_attach_path_qualifier(base, path))
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) >= cap:
+                return out
+    return out
+
 
 def _seen_urls(*paths: str) -> set[str]:
     seen = set()
@@ -1295,7 +2114,7 @@ def run_node_0(topic: str, num_queries: int = 10) -> Dict[str, Any]:
     prompt = base_prompt
 
     response = llm_client.chat.completions.create(
-        model="deepseek-v4-pro",
+        model=get_llm_config().get("model", "deepseek-v4.1-flash-krill"),
         messages=[
             {"role": "system", "content": "You are a helpful assistant and a senior software engineering researcher."},
             {"role": "user", "content": prompt}
@@ -1332,6 +2151,24 @@ def _strip_json_fence(text: str) -> str:
         raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
         raw = re.sub(r"\s*```$", "", raw)
     return raw.strip()
+
+def _topic_prompt_fields(topic: str, language: str) -> Dict[str, str]:
+    """课题材料。骨架提示词用这些空；旧提示词没有这些空时，多出来的字段会被忽略。"""
+    try:
+        return prompt_fields(ensure_topic_pack(topic, language))
+    except Exception as exc:
+        print(f"⚠️ 课题材料不可用: {exc}")
+        return {}
+
+
+def _format_prompt(template: str, **fields: Any) -> str:
+    try:
+        return template.format(**fields)
+    except KeyError as exc:
+        raise RuntimeError(
+            f"提示词缺少课题材料里的 {exc}。先跑 Profile_Node，或检查 topic_pack.json。"
+        ) from exc
+
 
 def _validate_topic_profile(profile: Dict[str, Any], topic: str) -> List[str]:
     """返回缺失/不合法字段说明；空列表表示可用。"""
@@ -1381,6 +2218,7 @@ def run_node_1(topic: str, language: str = "Java", **kwargs) -> Dict[str, Any]:
     print(f"{'='*60}")
     print(f"📋 topic: {topic}")
     print(f"📋 language: {language}")
+    pack_fields = _topic_prompt_fields(topic, language)
 
     if os.path.exists(NODE_1_PROFILE_FILE):
         try:
@@ -1405,19 +2243,27 @@ def run_node_1(topic: str, language: str = "Java", **kwargs) -> Dict[str, Any]:
         except Exception as e:
             print(f"ℹ️ 读取已有 profile 失败，将重生成: {e}")
 
-    fewshot_path = os.path.join(PROMPTS_DIR, "node_1_fewshot.json")
-    if os.path.exists(fewshot_path):
-        with open(fewshot_path, "r", encoding="utf-8") as f:
-            fewshot_json = f.read().strip()
-    else:
-        fewshot_json = "{}"
-        print("⚠️ 未找到 node_1_fewshot.json，将在无金样情况下生成")
+    fewshot_json = pack_fields.get("fewshot_json") or ""
+    if not fewshot_json:
+        fewshot_path = os.path.join(PROMPTS_DIR, "node_1_fewshot.json")
+        if os.path.exists(fewshot_path):
+            with open(fewshot_path, "r", encoding="utf-8") as f:
+                raw_fewshot = f.read().strip()
+            try:
+                sample_topic = str(json.loads(raw_fewshot).get("topic") or "").strip()
+            except json.JSONDecodeError:
+                sample_topic = ""
+            if sample_topic == topic:
+                fewshot_json = raw_fewshot
+    if not fewshot_json:
+        raise RuntimeError("课题材料没有生成，不能拿别的课题的例子来写画像。")
 
     base_prompt = _load_prompt("node_1_profile_prompt.txt")
     if not base_prompt:
         raise RuntimeError("未找到 prompts/node_1_profile_prompt.txt")
 
-    prompt = base_prompt.format(
+    prompt = _format_prompt(
+        base_prompt,
         topic=topic,
         language=language,
         fewshot_json=fewshot_json,
@@ -1605,7 +2451,7 @@ def run_node_2(
 
                 try:
                     res = llm_client.chat.completions.create(
-                        model="deepseek-v4-pro",
+                        model=get_llm_config().get("model", "deepseek-v4.1-flash-krill"),
                         messages=[{"role": "user", "content": prompt}],
                         temperature=0.0,
                     ).choices[0].message.content.strip().upper()
@@ -1945,6 +2791,9 @@ def _node4_llm_commit_yes(
         print(f"    ⚠️ LLM 过滤失败: {e}")
         return False
 
+_NATIVE_SOURCE_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".hxx")
+
+
 def _node4_filter_language_files(files: List[str], language: str) -> List[str]:
     ext = get_extension(language).lower()
     kept = []
@@ -1955,14 +2804,32 @@ def _node4_filter_language_files(files: List[str], language: str) -> List[str]:
     return kept
 
 
+def _node4_native_source_files(files: List[str]) -> List[str]:
+    kept = []
+    for path in files or []:
+        p = (path or "").strip()
+        if p.lower().endswith(_NATIVE_SOURCE_EXTS):
+            kept.append(p)
+    return kept
+
+
 def _node4_files_to_download(files: List[str], language: str) -> List[str]:
     """
-    优先下当前 language 的变更文件；若提交里没有该扩展名（例如 JNI 修正在 .c），
-    则退回下载该 commit 列出的全部变更文件。
+    优先下当前 language 的变更文件。提交里同时有该语言文件和 C/C++ 源文件时，两类都下。
+    若提交里没有该语言文件（例如 JNI 修正在 .c），则退回下载全部变更文件。
     """
     raw = [(p or "").strip() for p in (files or []) if (p or "").strip()]
     lang_files = _node4_filter_language_files(raw, language)
-    return lang_files or raw
+    if not lang_files:
+        return raw
+    merged: List[str] = []
+    seen: set[str] = set()
+    for path in lang_files + _node4_native_source_files(raw):
+        if path in seen:
+            continue
+        seen.add(path)
+        merged.append(path)
+    return merged
 
 
 def _node4_local_source_rels(local_dir: str) -> List[str]:
@@ -2022,6 +2889,11 @@ def _node4_download_commit_assets(
         print(
             f"    ℹ️ 提交无 {get_extension(language)} 变更，改为下载 "
             f"{len(lang_files)} 个变更文件"
+        )
+    elif lang_only and len(lang_files) > len(lang_only):
+        print(
+            f"    ℹ️ 提交同时改了 {get_extension(language)} 和 C/C++，"
+            f"两类都下，共 {len(lang_files)} 个文件"
         )
     downloaded: List[str] = []
 
@@ -2568,6 +3440,452 @@ def run_node_4(
         **stats,
     }
 
+
+def _node4_load_jsonl(path: str) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if not os.path.exists(path):
+        return rows
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line.strip())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                rows.append(rec)
+    return rows
+
+
+def _node4_record_shas(record: Dict[str, Any]) -> set:
+    shas = set()
+    for commit in record.get("commits") or []:
+        if not isinstance(commit, dict):
+            continue
+        sha = (commit.get("sha") or "").strip().lower()
+        if sha:
+            shas.add(sha)
+    return shas
+
+
+def rebuild_node4_commits_final() -> Dict[str, Any]:
+    """
+    由 Issue 通道 + commit 搜索通道派生 node_4_commits_final.jsonl。
+    每次整文件重算；去重键为 commit sha，Issue 通道优先。
+    """
+    issue_rows = _node4_load_jsonl(NODE_4_COMMITS_FILE)
+    search_rows = _node4_load_jsonl(NODE_4_COMMITS_SEARCH_FILE)
+    issue_shas: set = set()
+    for rec in issue_rows:
+        issue_shas |= _node4_record_shas(rec)
+
+    final_rows: List[Dict[str, Any]] = list(issue_rows)
+    seen = set(issue_shas)
+    added_search = 0
+    dropped_dup = 0
+    for rec in search_rows:
+        shas = _node4_record_shas(rec)
+        if shas and (shas & seen):
+            dropped_dup += 1
+            continue
+        final_rows.append(rec)
+        seen |= shas
+        added_search += 1
+
+    _write_jsonl(NODE_4_COMMITS_FINAL_FILE, final_rows)
+    print(
+        f"🔗 并集 -> {NODE_4_COMMITS_FINAL_FILE} | "
+        f"issue={len(issue_rows)} search={len(search_rows)} "
+        f"search入选={added_search} sha碰撞丢弃={dropped_dup} "
+        f"final={len(final_rows)}"
+    )
+    return {
+        "success": True,
+        "result_file": NODE_4_COMMITS_FINAL_FILE,
+        "issue_count": len(issue_rows),
+        "search_count": len(search_rows),
+        "search_kept": added_search,
+        "search_dropped_dup": dropped_dup,
+        "final_count": len(final_rows),
+    }
+
+
+def run_node_14(**kwargs) -> Dict[str, Any]:
+    """
+    Merge_Commit_Node：把 node_4_commits.jsonl 与 node_4_commits_search.jsonl
+    按 sha 并集，整文件重写 node_4_commits_final.jsonl。
+    """
+    print(f"\n{'='*60}")
+    print(f"🚀 启动 Merge_Commit_Node | 合并 Issue 通道与 commit 搜索通道")
+    print(f"{'='*60}")
+    if not os.path.exists(NODE_4_COMMITS_FILE) and not os.path.exists(NODE_4_COMMITS_SEARCH_FILE):
+        print("❌ 未找到 node_4_commits.jsonl 和 node_4_commits_search.jsonl，请先跑 Commit_Node / Commit_Search_Node")
+        return {
+            "success": False,
+            "error": "两边提交库都不存在",
+            "result_file": NODE_4_COMMITS_FINAL_FILE,
+            "final_count": 0,
+        }
+    result = rebuild_node4_commits_final()
+    print(f"\n✨ Merge_Commit_Node 执行完毕！")
+    return result
+
+
+_DOC_ONLY_SUFFIXES = (".md", ".txt", ".rst", ".adoc")
+_DOC_ONLY_NAMES = {"changelog", "changelog.md", "readme", "readme.md"}
+_MERGE_MSG_RE = re.compile(r"^\s*(merge\b|chore\b|docs\b|ci\b|bump\b)", re.IGNORECASE)
+
+
+def _node4_search_collect_shas(path: str) -> set:
+    shas = set()
+    if not os.path.exists(path):
+        return shas
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line.strip())
+            except json.JSONDecodeError:
+                continue
+            for commit in rec.get("commits") or []:
+                if not isinstance(commit, dict):
+                    continue
+                sha = (commit.get("sha") or "").strip().lower()
+                if sha:
+                    shas.add(sha)
+    return shas
+
+
+def _node4_search_files_docs_only(files: List[str]) -> bool:
+    names = [(p or "").strip() for p in (files or []) if (p or "").strip()]
+    if not names:
+        return False
+    for path in names:
+        base = os.path.basename(path).lower()
+        ext = os.path.splitext(base)[1]
+        if base not in _DOC_ONLY_NAMES and ext not in _DOC_ONLY_SUFFIXES:
+            return False
+    return True
+
+
+def _node4_search_load_queries(queries: List[str] | None) -> List[str]:
+    if queries:
+        return [q.strip() for q in queries if str(q).strip()]
+    if not os.path.exists(NODE_0_KEYWORDS_FILE):
+        return []
+    with open(NODE_0_KEYWORDS_FILE, "r", encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def _node4_search_llm_yes(
+    llm_client: OpenAI,
+    prompt_template: str,
+    topic_profile: Dict[str, Any],
+    topic: str,
+    keyword: str,
+    message: str,
+    files: List[str],
+    message_max_chars: int,
+) -> bool:
+    msg = (message or "").strip()
+    if not msg:
+        return False
+    if message_max_chars > 0 and len(msg) > message_max_chars:
+        msg = msg[:message_max_chars] + "\n...[message truncated]...\n"
+    file_lines = [(p or "").strip() for p in (files or []) if (p or "").strip()]
+    files_block = "\n".join(file_lines[:80]) if file_lines else "（无文件列表）"
+    msg_safe = msg.replace("{", "{{").replace("}", "}}")
+    files_safe = files_block.replace("{", "{{").replace("}", "}}")
+    if prompt_template:
+        prompt = prompt_template.format(
+            topic=topic,
+            keyword=keyword,
+            message=msg_safe,
+            files=files_safe,
+            consequence_patterns=topic_profile["consequence_patterns"],
+            misuse_signal_examples=topic_profile["misuse_signal_examples"],
+            self_check_narrative=topic_profile["self_check_narrative"],
+            mention_noise_terms=topic_profile["mention_noise_terms"],
+            no_deprecation_example=topic_profile["no_deprecation_example"],
+            no_spurious_example=topic_profile["no_spurious_example"],
+            no_omnibus_example=topic_profile["no_omnibus_example"],
+            no_correct_adoption_example=topic_profile["no_correct_adoption_example"],
+        )
+    else:
+        prompt = (
+            f"判断该 commit 是否与检索词【{keyword}】和课题【{topic}】直接相关。"
+            f"只回答 YES 或 NO。\n\nmessage:\n{msg}\n\nfiles:\n{files_block}"
+        )
+    try:
+        res = llm_client.chat.completions.create(
+            model=_llm_cfg.get("model", "deepseek-v4-pro"),
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+        ).choices[0].message.content.strip().upper()
+        verdict = res.split()[0] if res else ""
+        return verdict == "YES" or res == "YES"
+    except Exception as e:
+        print(f"    ⚠️ LLM 过滤失败: {e}")
+        return False
+
+
+def run_node_4_search(
+    topic: str | None = None,
+    language: str | None = None,
+    queries: List[str] | None = None,
+    sleep: float | None = None,
+    **kwargs,
+) -> Dict[str, Any]:
+    """
+    Commit_Search_Node：按关键词直接搜索 GitHub commit，YES 立即追加写入
+    node_4_commits_search.jsonl（不覆盖）。每个关键词本轮最多 commits_per_query 条。
+    """
+    print(f"\n{'='*60}")
+    print(f"🚀 启动 Commit_Search_Node | 直接搜索 commit 入库")
+    print(f"{'='*60}")
+
+    node_cfg = get_node_config("node_4_search") or {}
+    if sleep is None:
+        sleep = float(kwargs.get("sleep", node_cfg.get("sleep", 1.0)))
+    commits_per_query = int(
+        kwargs.get("commits_per_query", node_cfg.get("commits_per_query", 1))
+    )
+    max_llm_candidates = int(
+        kwargs.get(
+            "max_llm_candidates_per_query",
+            node_cfg.get("max_llm_candidates_per_query", 50),
+        )
+    )
+    save_patch = bool(kwargs.get("save_patch", node_cfg.get("save_patch", True)))
+    message_max_chars = int(
+        kwargs.get("message_max_chars", node_cfg.get("message_max_chars", 4000))
+    )
+    if topic is None:
+        topic = get_config().get("defaults", {}).get(
+            "topic", "ThreadLocal misuse in Java thread pools"
+        )
+    if language is None:
+        language = get_config().get("defaults", {}).get("language", "Java")
+
+    try:
+        topic_profile = _load_topic_profile(topic)
+    except RuntimeError as e:
+        print(f"❌ {e}")
+        return {
+            "success": False,
+            "error": str(e),
+            "added_count": 0,
+            "result_file": NODE_4_COMMITS_SEARCH_FILE,
+        }
+
+    queries = _node4_search_load_queries(queries)
+    if not queries:
+        print("❌ 没有找到关键词，请先运行 Keyword_Node 或传入 queries")
+        return {
+            "success": False,
+            "error": "没有关键词",
+            "added_count": 0,
+            "result_file": NODE_4_COMMITS_SEARCH_FILE,
+        }
+
+    search_shas = _node4_search_collect_shas(NODE_4_COMMITS_SEARCH_FILE)
+    issue_shas = _node4_search_collect_shas(NODE_4_COMMITS_FILE)
+    seen_shas = set(search_shas) | set(issue_shas)
+    print(
+        f"💾 已锁定 sha {len(seen_shas)} 个"
+        f"（search 库 {len(search_shas)} + Issue 通道 {len(issue_shas)}），本次跳过"
+    )
+
+    llm_client = _get_llm_client()
+    github_client = _get_github_client()
+    prompt_template = _load_prompt("node_4_search_filter_prompt.txt")
+    os.makedirs(NODE_4_SOURCE_DIR, exist_ok=True)
+
+    print(f"⚙️ topic={topic}")
+    print(f"⚙️ language={language}")
+    print(f"⚙️ 每词目标 YES: {commits_per_query}")
+    print(f"⚙️ 每词最多送 LLM: {max_llm_candidates}")
+    print(f"🔍 关键词: {queries}\n")
+
+    total_added = 0
+    per_query_stats: List[Dict[str, Any]] = []
+
+    for query in queries:
+        print(f"\n🔍 正在检索 commit: '{query}' ...")
+        accepted = 0
+        llm_seen = 0
+        stop_reason = "search_exhausted"
+        search_q = f"{query} merge:false"
+
+        try:
+            for hit in github_client.search_commits(query=search_q):
+                if accepted >= commits_per_query:
+                    stop_reason = "target_reached"
+                    break
+                if llm_seen >= max_llm_candidates:
+                    stop_reason = "llm_cap_reached"
+                    break
+
+                try:
+                    sha = (hit.sha or "").strip()
+                    repo_obj = hit.repository
+                    repository = (repo_obj.full_name if repo_obj else "") or ""
+                    parents = hit.parents or []
+                    raw_message = ""
+                    if hit.commit is not None:
+                        raw_message = hit.commit.message or ""
+                    html_url = hit.html_url or ""
+                except Exception as e:
+                    print(f"  [跳过-解析失败] {e}")
+                    continue
+
+                sha_key = sha.lower()
+                if not sha or not repository:
+                    continue
+                if sha_key in seen_shas:
+                    continue
+                if len(parents) >= 2:
+                    seen_shas.add(sha_key)
+                    continue
+                if not raw_message.strip() or len(raw_message.strip()) < 12:
+                    seen_shas.add(sha_key)
+                    continue
+                if _MERGE_MSG_RE.match(raw_message):
+                    seen_shas.add(sha_key)
+                    continue
+
+                detail = _node4_get_commit(repository, sha)
+                time.sleep(sleep)
+                message = (detail.get("message") or raw_message or "").strip()
+                files = detail.get("files") or []
+                author_date = detail.get("author_date") or ""
+                commit_url = detail.get("url") or html_url or (
+                    f"https://github.com/{repository}/commit/{sha}"
+                )
+
+                if _node4_search_files_docs_only(files):
+                    print(f"  [跳过-仅文档] {repository} {sha[:12]}")
+                    seen_shas.add(sha_key)
+                    continue
+
+                llm_seen += 1
+                is_yes = _node4_search_llm_yes(
+                    llm_client=llm_client,
+                    prompt_template=prompt_template,
+                    topic_profile=topic_profile,
+                    topic=topic,
+                    keyword=query,
+                    message=message,
+                    files=files,
+                    message_max_chars=message_max_chars,
+                )
+                seen_shas.add(sha_key)
+
+                if not is_yes:
+                    print(f"  [过滤] {repository} {sha[:12]} | {message.splitlines()[0][:80]}")
+                    time.sleep(sleep)
+                    continue
+
+                assets = _node4_download_commit_assets(
+                    repository=repository,
+                    sha=sha,
+                    files=files,
+                    language=language,
+                    save_patch=save_patch,
+                    sleep=sleep,
+                )
+                record = _node4_build_record(
+                    {
+                        "url": commit_url,
+                        "repository": repository,
+                        "matched_query": query,
+                    },
+                    source="from_commit_search",
+                    status="ok",
+                    commits_payload=[
+                        {
+                            "sha": sha,
+                            "url": commit_url,
+                            "message": message,
+                            "author_date": author_date,
+                            "files": files,
+                            "is_merge_commit": False,
+                            "source_code": assets["source_code"],
+                            "has_patch": assets["has_patch"],
+                            "local_dir": assets["local_dir"],
+                            "downloaded_files": assets["downloaded_files"],
+                        }
+                    ],
+                    associated_pr=None,
+                )
+                with open(NODE_4_COMMITS_SEARCH_FILE, "a", encoding="utf-8") as f_res:
+                    f_res.write(json.dumps(record, ensure_ascii=False) + "\n")
+                accepted += 1
+                total_added += 1
+                title = message.splitlines()[0][:80]
+                print(
+                    f"  [保留+写入] ({accepted}/{commits_per_query}) -> "
+                    f"{repository} {sha[:12]} | {title}"
+                )
+                time.sleep(sleep)
+                if accepted >= commits_per_query:
+                    stop_reason = "target_reached"
+                    break
+        except Exception as e:
+            print(f"⚠️ 检索 '{query}' 失败: {e}")
+            stop_reason = "error"
+
+        if accepted >= commits_per_query:
+            stop_reason = "target_reached"
+            print(
+                f"  ✅ 本词结束: 入库 {accepted}/{commits_per_query}，"
+                f"LLM 新候选 {llm_seen}（已凑满）"
+            )
+        elif stop_reason == "llm_cap_reached":
+            print(
+                f"  ⚠️ 本词结束: 入库 {accepted}/{commits_per_query}，"
+                f"LLM 新候选已达 {llm_seen}/{max_llm_candidates}（未凑满）"
+            )
+        elif stop_reason == "error":
+            print(
+                f"  ⚠️ 本词结束: 入库 {accepted}/{commits_per_query}，"
+                f"LLM 新候选 {llm_seen}（检索出错）"
+            )
+        else:
+            print(
+                f"  ⚠️ 本词结束: 入库 {accepted}/{commits_per_query}，"
+                f"LLM 新候选 {llm_seen}（搜索结果耗尽）"
+            )
+
+        per_query_stats.append(
+            {
+                "query": query,
+                "accepted": accepted,
+                "llm_seen": llm_seen,
+                "stop_reason": stop_reason,
+            }
+        )
+        time.sleep(sleep)
+
+    if total_added:
+        print(f"\n💾 本轮新增已追加写入 -> {NODE_4_COMMITS_SEARCH_FILE}")
+        print(f"\n✨ 成功录入 {total_added} 个 commit。")
+    else:
+        print("\n⚠️ 未发现高度相关的 commit，未执行文件写入。")
+
+    print(f"\n✨ Commit_Search_Node 执行完毕！本次成功录入 {total_added} 个 commit。")
+    return {
+        "success": True,
+        "added_count": total_added,
+        "result_file": NODE_4_COMMITS_SEARCH_FILE,
+        "used_queries": queries,
+        "per_query_stats": per_query_stats,
+        "source_code_dir": NODE_4_SOURCE_DIR,
+    }
+
+
 def _parse_github_issue_url(url: str) -> Dict[str, Any]:
     """从 GitHub Issue/PR URL 解析 owner/repo/number/是否为 PR。"""
     if not url:
@@ -2642,10 +3960,15 @@ def llm_extract_files_for_node3(title: str, issue_body: str) -> List[str]:
     if len(body_for_llm) > max_body:
         body_for_llm = body_for_llm[:max_body]
 
+    topic, language = str(get_default("topic") or ""), str(get_default("language") or "Java")
+    reason = _topic_prompt_fields(topic, language).get("extract_reason") or ""
+    if "{extract_reason}" in base_prompt and not reason:
+        raise RuntimeError("提示词需要课题材料里的 extract_reason。先跑 Profile_Node，或检查 topic_pack.json。")
     prompt = (
         base_prompt
         .replace("{title}", title or "")
         .replace("{issue_body}", body_for_llm)
+        .replace("{extract_reason}", reason)
     )
 
     llm_client = _get_llm_client()
@@ -3011,6 +4334,40 @@ def _llm_call_with_wait(label: str, fn):
         elapsed = int(time.time() - started)
         _print_flush(f"   ✅ {label}：LLM 已返回（耗时 {elapsed}s）")
 
+def _node6_topic_fields() -> dict[str, str]:
+    """节点 6 提示词里的课题边界。画像缺失或课题对不上时，只留课题原文。"""
+    topic = str(get_default("topic", "") or "").strip()
+    fields = {
+        "topic": topic or "（未配置课题）",
+        "consequence_patterns": "（无）",
+        "self_check_narrative": "（无）",
+        "no_spurious_example": "（无）",
+    }
+    if not topic or not os.path.exists(NODE_1_PROFILE_FILE):
+        return fields
+    try:
+        with open(NODE_1_PROFILE_FILE, "r", encoding="utf-8") as handle:
+            profile = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return fields
+    if profile.get("topic") != topic:
+        return fields
+    for key in ("consequence_patterns", "self_check_narrative", "no_spurious_example"):
+        value = str(profile.get(key) or "").strip()
+        if value:
+            fields[key] = value
+    return fields
+
+
+def _fill_node6_prompt(template: str, **extra: str) -> str:
+    fields = _node6_topic_fields()
+    fields.update(extra)
+    text = template
+    for key, value in fields.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
 def _compact_facts_for_rule_synthesis(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Stage2 只送归纳所需字段；不改磁盘上的 case facts 文件。"""
     keep = (
@@ -3044,7 +4401,7 @@ def _synthesize_node6_rules_from_facts(
     facts_json = json.dumps(compact_facts, ensure_ascii=False, indent=2)
     prompt_tmpl = _load_prompt(prompt_filename)
     if prompt_tmpl:
-        user_prompt = prompt_tmpl.replace("{case_facts}", facts_json)
+        user_prompt = _fill_node6_prompt(prompt_tmpl, case_facts=facts_json)
     else:
         user_prompt = f"""请根据以下 case facts 归纳误用模式规则 JSON 数组。
 
@@ -3075,7 +4432,7 @@ def _synthesize_node6_rules_from_facts(
                     messages=[
                         {
                             "role": "system",
-                            "content": "你根据结构化 case facts 合并提炼误用模式规则，只输出完整 JSON 数组，必须用 [START_JSON] 与 [END_JSON] 包裹。",
+                            "content": "你只按课题边界归纳误用。错误行为相同的并成一条，不要因为字段名或 API 符号不同就拆开。对不上课题、或是另一种缺陷的 fact 丢掉，不要为它们新开规则。最多 4 条。只输出完整 JSON 数组，必须用 [START_JSON] 与 [END_JSON] 包裹。",
                         },
                         {"role": "user", "content": prompt},
                     ],
@@ -3114,6 +4471,38 @@ def _synthesize_node6_rules_from_facts(
         pass
     return last_extracted
 
+
+def _node6_seed_set(rule: dict[str, Any]) -> set:
+    tokens = []
+    for key in ("search_query_seeds", "key_apis"):
+        for item in rule.get(key) or []:
+            token = str(item or "").strip().lower()
+            if token:
+                tokens.append(token)
+    return set(tokens)
+
+
+def _node6_seed_jaccard(left: set, right: set) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
+def _node6_mutex_collapsed_distinct(
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> bool:
+    """互斥检查收成 1 条、且原规则种子并不重合时，视为过粗。收到 2～4 条则保留。"""
+    if len(before) <= 1 or len(after) >= len(before) or len(after) >= 2:
+        return False
+    seed_sets = [_node6_seed_set(rule) for rule in before]
+    max_overlap = 0.0
+    for i, left in enumerate(seed_sets):
+        for right in seed_sets[i + 1 :]:
+            max_overlap = max(max_overlap, _node6_seed_jaccard(left, right))
+    return len(before) >= 3 and max_overlap < 0.6
+
+
 def _mutex_check_node6_rules(
     llm_client: OpenAI,
     rules: list[dict[str, Any]],
@@ -3128,9 +4517,9 @@ def _mutex_check_node6_rules(
     rules_json = json.dumps(rules, ensure_ascii=False, indent=2)
     prompt_tmpl = _load_prompt("node_6_rule_mutex_check_prompt.txt")
     if prompt_tmpl:
-        user_prompt = prompt_tmpl.replace("{rules_json}", rules_json)
+        user_prompt = _fill_node6_prompt(prompt_tmpl, rules_json=rules_json)
     else:
-        user_prompt = f"""请对下列误用规则做互斥检查：相同机制合并，不同机制保持分开；修正 search_query_seeds 为符号化短片段。只输出 JSON 数组。
+        user_prompt = f"""请按错误行为合并下列规则。符号不同但错误行为相同的必须合并。对不上课题、或是另一种缺陷的整条删掉。最终 2 到 4 条，不要并成 1 条。只输出 JSON 数组。
 
 {rules_json}
 
@@ -3159,7 +4548,7 @@ def _mutex_check_node6_rules(
                 messages=[
                     {
                         "role": "system",
-                        "content": "你检查误用规则的互斥性并做必要修正，只输出完整 JSON 数组，必须用 [START_JSON] 与 [END_JSON] 包裹。",
+                        "content": "你按错误行为合并规则，不因为符号不同就保留多条。删掉对不上课题或另一种缺陷的规则。最终 2 到 4 条，不要并成 1 条万能规则。只输出完整 JSON 数组，必须用 [START_JSON] 与 [END_JSON] 包裹。",
                     },
                     {"role": "user", "content": user_prompt},
                 ],
@@ -3174,6 +4563,12 @@ def _mutex_check_node6_rules(
         try:
             checked = json.loads(checked_str)
             if isinstance(checked, list) and checked:
+                if _node6_mutex_collapsed_distinct(rules, checked):
+                    _print_flush(
+                        f"   ⚠️ 互斥检查过粗（{len(rules)} → {len(checked)}），"
+                        f"保留 Stage2 原规则"
+                    )
+                    return rules
                 _print_flush(f"   ✅ 互斥检查完成：{len(rules)} → {len(checked)} 条")
                 return checked
         except Exception as exc:
@@ -3331,9 +4726,9 @@ def _node5_read_commit_local_assets(
 
 def _node5_build_commit_dataset() -> tuple[list[dict[str, Any]], dict[str, int]]:
     """
-    组装 Issue+主Commit 双证据数据集。
-    仅 status=ok 且能关联到 node_2_result.json、且主 commit 有源码/patch 的记录。
-    关联键 linked_node1_url 是落盘历史字段名，值为节点 2 的 Issue/PR URL。
+    组装案例数据集。读 node_4_commits_final.jsonl（Merge_Commit_Node 产物）。
+    仅 status=ok 且主 commit 有源码/patch 的记录。
+    Issue 通道仍对齐 node_2_result.json；from_commit_search 允许没有 Issue。
     """
     node5_cfg = get_node_config("node_5") or {}
     # 0 = 不截断 / 不限制数量
@@ -3349,21 +4744,18 @@ def _node5_build_commit_dataset() -> tuple[list[dict[str, Any]], dict[str, int]]
         "skipped_no_primary": 0,
         "skipped_dup_sha": 0,
         "accepted": 0,
+        "accepted_commit_search": 0,
+        "source_file": NODE_4_COMMITS_FINAL_FILE,
     }
-    if not os.path.exists(NODE_4_COMMITS_FILE):
+    if not os.path.exists(NODE_4_COMMITS_FINAL_FILE):
         raise FileNotFoundError(
-            f"未找到 {NODE_4_COMMITS_FILE}，请先运行 Commit_Node"
+            f"未找到 {NODE_4_COMMITS_FINAL_FILE}，请先运行 Merge_Commit_Node"
         )
 
     issue_index = _node5_load_issue_index()
-    if not issue_index:
-        raise FileNotFoundError(
-            f"未找到可用 Issue 库 {NODE_2_RESULT_FILE}，请先运行 Issue_Node"
-        )
-
     dataset: list[dict[str, Any]] = []
     seen_shas: set[str] = set()
-    with open(NODE_4_COMMITS_FILE, "r", encoding="utf-8") as f:
+    with open(NODE_4_COMMITS_FINAL_FILE, "r", encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
@@ -3376,14 +4768,14 @@ def _node5_build_commit_dataset() -> tuple[list[dict[str, Any]], dict[str, int]]
                 stats["skipped_not_ok"] += 1
                 continue
 
-            # 历史字段名：节点 2 的 Issue/PR URL（已有 jsonl 不能改键）
+            is_commit_search = rec.get("source") == "from_commit_search"
             url = rec.get("linked_node1_url") or ""
-            issue = issue_index.get(url)
-            if not issue:
+            issue = None if is_commit_search else issue_index.get(url)
+            if not is_commit_search and not issue:
                 stats["skipped_no_issue"] += 1
                 continue
 
-            keyword = rec.get("matched_query") or issue.get("matched_query") or ""
+            keyword = rec.get("matched_query") or (issue.get("matched_query") if issue else "") or ""
             primary = _node5_select_primary_commit(rec.get("commits") or [], keyword)
             if not primary:
                 stats["skipped_no_primary"] += 1
@@ -3408,15 +4800,25 @@ def _node5_build_commit_dataset() -> tuple[list[dict[str, Any]], dict[str, int]]
                 stats["skipped_no_primary"] += 1
                 continue
 
-            body = issue.get("body") or ""
+            if issue:
+                title = issue.get("title") or ""
+                body = issue.get("body") or ""
+                repository = rec.get("repository") or issue.get("repository") or ""
+            else:
+                title = (primary.get("message") or "").splitlines()[0].strip()
+                body = (
+                    "（无 Issue/PR 文本，本条来自 commit 搜索；"
+                    "请以 commit message 与 patch 为主要证据。）"
+                )
+                repository = rec.get("repository") or ""
             if issue_body_max > 0 and len(body) > issue_body_max:
                 body = body[:issue_body_max] + "\n...[issue body truncated]...\n"
 
             seen_shas.add(sha)
             dataset.append(
                 {
-                    "repository": rec.get("repository") or issue.get("repository") or "",
-                    "title": issue.get("title") or "",
+                    "repository": repository,
+                    "title": title,
                     "url": url,
                     "matched_query": keyword,
                     "body": body,
@@ -3428,32 +4830,36 @@ def _node5_build_commit_dataset() -> tuple[list[dict[str, Any]], dict[str, int]]
                     "has_patch": assets["has_patch_file"],
                     "source_files": assets["source_files"],
                     "local_dir": assets["local_dir"],
+                    "source": rec.get("source") or "",
                     "all_commit_shas": [
                         c.get("sha") for c in (rec.get("commits") or []) if c.get("sha")
                     ],
                 }
             )
             stats["accepted"] += 1
+            if is_commit_search:
+                stats["accepted_commit_search"] += 1
 
     return dataset, stats
 
 def _format_single_case_material_commit(case: dict[str, Any], case_id: int) -> str:
-    """Issue 文本 + patch.diff + commit 源码，供 commit 模式 case_fact。"""
+    """Issue 文本（可缺）+ patch.diff + commit 源码，供 case_fact。"""
     body = case.get("body") or ""
     patch = case.get("patch_text") or ""
     source_files = case.get("source_files") or []
     source_block = _format_source_files_for_prompt(source_files)
     patch_block = patch if patch.strip() else "（无 patch.diff）"
+    issue_block = body.strip() if (body or "").strip() else "（无 Issue/PR 文本）"
     return (
         f"Case ID: {case_id}\n"
         f"Repository: {case.get('repository', '')}\n"
         f"Title: {case.get('title', '')}\n"
-        f"Issue URL: {case.get('url', '')}\n"
+        f"Issue/Commit URL: {case.get('url', '')}\n"
         f"Matched Query: {case.get('matched_query', '')}\n"
         f"Primary Commit SHA: {case.get('commit_sha', '')}\n"
         f"Commit URL: {case.get('commit_url', '')}\n"
         f"Commit Message:\n{case.get('commit_message', '')}\n\n"
-        f"## Issue / PR 文本\n{body}\n\n"
+        f"## Issue / PR 文本（可缺）\n{issue_block}\n\n"
         f"## 修复 patch.diff（优先证据）\n```diff\n{patch_block}\n```\n\n"
         f"## 对应源码（node_4_source_code/{case.get('commit_sha', '')}/）\n{source_block}"
     )
@@ -3627,10 +5033,10 @@ def _extract_node5_case_fact(
 
 def run_node_5() -> Dict[str, Any]:
     """
-    节点 5（Issue+提交双证据）：
-      仅使用节点 4 中 status=ok 且能对齐 node_2_result 的案例；
-      每条只取 1 个主提交；逐条写 case_fact。
-      已有可用 fact 会复用，只补抽缺失或无效（parse_error/空摘要/API 失败）的案例。
+    节点 5：从 node_4_commits_final.jsonl 生成 case facts。
+      status=ok 且主 commit 有源码/patch；Issue 通道对齐 node_2，
+      from_commit_search 允许没有 Issue。
+      已有可用 fact 会复用，只补抽缺失或无效的案例。
       输出：node_5_case_facts.jsonl
       规则合成请运行节点 6。
     """
@@ -3644,16 +5050,18 @@ def run_node_5() -> Dict[str, Any]:
 
     try:
         dataset, build_stats = _node5_build_commit_dataset()
+        print(f"📂 读取 commit 并集: {build_stats.get('source_file', '')}")
         print(
             f"📥 Commit 库记录 {build_stats['commit_records']} | "
-            f"入选 {build_stats['accepted']} | "
+            f"入选 {build_stats['accepted']}"
+            f"（其中 commit 搜索 {build_stats.get('accepted_commit_search', 0)}） | "
             f"跳过 not_ok={build_stats['skipped_not_ok']} "
             f"no_issue={build_stats['skipped_no_issue']} "
             f"no_primary={build_stats['skipped_no_primary']} "
             f"dup_sha={build_stats['skipped_dup_sha']}"
         )
         if not dataset:
-            raise RuntimeError("没有同时具备 Issue + 合格 Commit 的案例，无法提炼")
+            raise RuntimeError("没有合格 Commit 案例（源码/patch），无法提炼")
 
         facts_by_key = _node5_index_existing_facts(_load_commit_case_facts())
         existing_usable = sum(1 for f in facts_by_key.values() if _node5_fact_usable(f))
@@ -3662,7 +5070,7 @@ def run_node_5() -> Dict[str, Any]:
             f"（其中可用 {existing_usable}），将跳过已有有效记录，只补缺失/失败"
         )
 
-        print("🧠 Stage 1：逐个 Issue + 主 Commit（patch→源码）生成 case_fact...")
+        print("🧠 Stage 1：逐个案例（Issue 可缺；patch→源码）生成 case_fact...")
         skipped = 0
         extracted = 0
         retried = 0
@@ -3870,28 +5278,363 @@ def run_node_6() -> Dict[str, Any]:
         print(f"\n❌ Rule_Node 运行失败: {e}")
         return {"success": False, "error": str(e)}
 
+def _topic_repos_for_search(topic: str, language: str) -> List[str]:
+    """读 topic_repos.jsonl 里同一课题、同一语言的仓库。顺序保持文件里的顺序。"""
+    wanted_topic = str(topic or "").strip()
+    wanted_language = str(language or "").strip().lower()
+    names: List[str] = []
+    seen: set[str] = set()
+    for row in _load_topic_repo_rows():
+        if str(row.get("topic") or "").strip() != wanted_topic:
+            continue
+        if str(row.get("search_language") or "").strip().lower() != wanted_language:
+            continue
+        if row.get("filter_version") != _TOPIC_REPO_FILTER:
+            continue
+        name = str(row.get("full_name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _repo_mode_stem() -> str:
+    """有对得上的仓库名单时，候选写到单独前缀，避免盖住全库搜索的旧文件。"""
+    topic = str(get_default("topic", "") or "")
+    language = str(get_default("language", "") or "")
+    if not _topic_repos_for_search(topic, language):
+        return ""
+    cfg = get_node_config("node_7") or {}
+    stem = str(cfg.get("repo_candidates_stem") or "node_7_repo").strip()
+    return stem or "node_7_repo"
+
+
+def _node7_literal_seeds(pattern: dict[str, Any], config: "Node7Config") -> tuple[list[str], list[str]]:
+    """只用规则种子。源码里不会出现的双下划线写法丢掉。"""
+    usable: list[str] = []
+    skipped: list[str] = []
+    for seed in pattern.get("search_query_seeds") or []:
+        text = str(seed or "").strip()
+        if not text:
+            continue
+        if ".__" in text:
+            skipped.append(text)
+            continue
+        usable.append(text)
+    queries = _normalize_code_search_queries(
+        usable, config.language, config.query_required_terms
+    )
+    return queries, skipped
+
+
+def _attach_repo_qualifier(query: str, full_name: str) -> str:
+    if re.search(r"\brepo\s*:", query or "", flags=re.IGNORECASE):
+        return query
+    return f"{query} repo:{full_name}".strip()
+
+
+def _saved_repo_names(path: str) -> List[str]:
+    names: List[str] = []
+    seen: set[str] = set()
+    if not os.path.isfile(path):
+        return names
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            name = str(item.get("repository") or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+def _github_rate_limited(exc: GithubException) -> bool:
+    return getattr(exc, "status", None) in (403, 429)
+
+
+def _node7_collect_one(
+    github_client: Github,
+    query: str,
+    *,
+    config: "Node7Config",
+    visited: set[str],
+    anchors: list[str],
+    pattern_meta: dict[str, Any],
+    search_lang: str,
+    scan_cap: int,
+    only_repo: str = "",
+) -> tuple[dict[str, Any] | None, int, str]:
+    """一条查询里收下第一个合格文件。"""
+    scanned = 0
+    stop = "search_exhausted"
+    attempts = 0
+    while attempts < 2:
+        attempts += 1
+        try:
+            for result in github_client.search_code(query=query):
+                if scanned >= scan_cap:
+                    stop = "scan_cap_reached"
+                    print(f"  ↪️ 已扫描 {scanned} 条仍无新候选")
+                    return None, scanned, stop
+                scanned += 1
+                repo = result.repository
+                file_url = result.html_url or ""
+                file_path = result.path or ""
+                full_name = repo.full_name
+                if only_repo and full_name != only_repo:
+                    continue
+                if not file_url or file_url in visited:
+                    print(f"  [{scanned}] 跳过(已存在): {full_name}/{file_path}")
+                    continue
+                pre_reject = _node7_reject_reason(
+                    repository=full_name,
+                    file_path=file_path,
+                    stars=repo.stargazers_count,
+                    snippet="",
+                    config=config,
+                )
+                if pre_reject and not pre_reject.startswith("假亲缘:"):
+                    print(f"  [{scanned}] 跳过({pre_reject}): {full_name}/{file_path}")
+                    continue
+                try:
+                    raw = result.decoded_content
+                except Exception:
+                    try:
+                        raw = base64.b64decode(result.content)
+                    except Exception:
+                        print(f"  [{scanned}] 跳过(无法解码): {full_name}/{file_path}")
+                        continue
+                lines = raw.decode("utf-8", errors="replace").splitlines()
+                snippet = _build_snippet_for_candidate(lines, anchors, config.context_lines)
+                if not snippet.strip():
+                    print(f"  [{scanned}] 跳过(空片段): {full_name}/{file_path}")
+                    continue
+                reject = _node7_reject_reason(
+                    repository=full_name,
+                    file_path=file_path,
+                    stars=repo.stargazers_count,
+                    snippet=snippet,
+                    config=config,
+                )
+                if reject:
+                    print(f"  [{scanned}] 跳过({reject}): {full_name}/{file_path}")
+                    continue
+                candidate = CodeCandidate(
+                    repository=full_name,
+                    repository_stars=repo.stargazers_count,
+                    repository_forks=repo.forks_count,
+                    repository_updated_at=(
+                        repo.updated_at.isoformat() if repo.updated_at else ""
+                    ),
+                    file_path=file_path,
+                    file_url=file_url,
+                    query=query,
+                    code_snippet=snippet,
+                    known_issue_hits=[],
+                    pattern_index=pattern_meta["pattern_index"],
+                    misuse_pattern_name=pattern_meta["misuse_pattern_name"],
+                    pattern_description=pattern_meta["pattern_description"],
+                    target_frameworks_or_classes=list(
+                        pattern_meta["target_frameworks_or_classes"]
+                    ),
+                    vulnerable_methods=list(pattern_meta["vulnerable_methods"]),
+                    key_apis=list(pattern_meta["key_apis"]),
+                    detection_strategy=pattern_meta["detection_strategy"],
+                    search_language=search_lang,
+                )
+                record = asdict(candidate)
+                for key in (
+                    "candidates_file",
+                    "candidates_stem",
+                    "line_no",
+                    "local_source_path",
+                ):
+                    record.pop(key, None)
+                return record, scanned, "got_one"
+            return None, scanned, stop
+        except GithubException as exc:
+            if _github_rate_limited(exc) and attempts < 2:
+                print("  ⚠️ 代码搜索太频繁，等 30 秒再试一次")
+                time.sleep(30)
+                scanned = 0
+                continue
+            print(f"⚠️ GitHub 搜索失败: {query} | {exc.status} {exc.data}")
+            return None, scanned, "error"
+        except Exception as exc:
+            print(f"⚠️ GitHub 搜索失败: {query} | {exc}")
+            return None, scanned, "error"
+    return None, scanned, "error"
+
+
+def _node7_search_pattern_in_repos(
+    *,
+    github_client: Github,
+    config: "Node7Config",
+    pattern: dict[str, Any],
+    pattern_index: int,
+    pattern_name: str,
+    pattern_rules: "RuleBook",
+    search_lang: str,
+    repo_names: List[str],
+    mode_candidates_file: str,
+    visited: set[str],
+    hits_this_round: int,
+    max_repos: int,
+    scan_cap: int,
+    pause: float,
+) -> dict[str, Any]:
+    """每个仓库最多留 1 个文件。本轮再收 hits_this_round 个新文件，或扫完上限就停。"""
+    queries, skipped = _node7_literal_seeds(pattern, config)
+    if skipped:
+        print("  跳过不会出现在源码里的种子: " + ", ".join(skipped))
+    print(f"🤖 仓库内查询 {len(queries)} 条，不扩写")
+    for index, query in enumerate(queries, 1):
+        print(f"   [{index}] {query}")
+    already = _saved_repo_names(mode_candidates_file)
+    pending = [name for name in repo_names if name not in set(already)]
+    print(
+        f"💾 已有 {len(already)} 个仓库，还剩 {len(pending)} 个。"
+        f"本轮再收 {hits_this_round} 个"
+    )
+    if not pending:
+        print("✅ 名单里的仓库都已经留过文件，本模式不再搜")
+        return {
+            "search_language": search_lang,
+            "pattern_index": pattern_index,
+            "pattern_name": pattern_name,
+            "accepted": 0,
+            "queries_hit": 0,
+            "queries_miss": 0,
+            "stop_reason": "repos_exhausted",
+            "queries_used": 0,
+            "output_file": mode_candidates_file,
+        }
+    if not queries:
+        print(f"⚠️ 模式 {pattern_index} 没有可搜的种子，跳过")
+        return {
+            "search_language": search_lang,
+            "pattern_index": pattern_index,
+            "pattern_name": pattern_name,
+            "accepted": 0,
+            "queries_hit": 0,
+            "queries_miss": 0,
+            "stop_reason": "no_queries",
+            "queries_used": 0,
+            "output_file": mode_candidates_file,
+        }
+
+    anchors = pattern_rules.anchors()
+    pattern_meta = _candidate_pattern_metadata(pattern, pattern_index)
+    accepted = 0
+    repos_hit = 0
+    repos_miss = 0
+    scanned_repos = 0
+    searches = 0
+    stop_reason = "repos_exhausted"
+    target = hits_this_round
+    for full_name in pending:
+        if accepted >= target:
+            stop_reason = "hits_reached"
+            break
+        if scanned_repos >= max_repos:
+            stop_reason = "repos_capped"
+            break
+        scanned_repos += 1
+        print(f"\n📦 [{scanned_repos}] {full_name}")
+        got = False
+        for query in queries:
+            if accepted >= target:
+                break
+            scoped = _attach_repo_qualifier(query, full_name)
+            searches += 1
+            print(f"🔍 {scoped}")
+            record, _scanned, _why = _node7_collect_one(
+                github_client,
+                scoped,
+                config=config,
+                visited=visited,
+                anchors=anchors,
+                pattern_meta=pattern_meta,
+                search_lang=search_lang,
+                scan_cap=scan_cap,
+                only_repo=full_name,
+            )
+            if pause:
+                time.sleep(pause)
+            if not record:
+                continue
+            _append_jsonl(mode_candidates_file, record)
+            visited.add(record.get("file_url") or "")
+            accepted += 1
+            got = True
+            print(
+                f"  [保留+写入] {full_name}/{record.get('file_path')} "
+                f"(本模式本轮 +{accepted}/{target})"
+            )
+            break
+        if got:
+            repos_hit += 1
+        else:
+            repos_miss += 1
+            print(f"  ⚠️ {full_name} 没有留下文件")
+        if accepted >= target:
+            stop_reason = "hits_reached"
+            break
+    print(
+        f"  ✅ 本模式结束: 新增 {accepted} "
+        f"（有文件的仓库 {repos_hit}，没有的 {repos_miss}，查询 {searches} 次）"
+    )
+    return {
+        "search_language": search_lang,
+        "pattern_index": pattern_index,
+        "pattern_name": pattern_name,
+        "accepted": accepted,
+        "queries_hit": repos_hit,
+        "queries_miss": repos_miss,
+        "stop_reason": stop_reason,
+        "queries_used": searches,
+        "output_file": mode_candidates_file,
+    }
+
+
 def run_node_7(language: str = "Java", topic: str | None = None, **kwargs) -> Dict[str, Any]:
     """
     节点 7：按规则中的每个 misuse pattern 做 GitHub Code Search。
 
     配额（方案 A）：
-      - 每个模式内：对每条 query（seeds + LLM 扩写）本轮最多写入 1 条新候选
+      - 每个模式内：对每条 query（seeds + LLM 扩写）本轮最多写入 hits_per_query 条新候选
       - 该 query 搜空 / 全重复 / 过滤掉 → 跳过，继续下一条 query
       - 该模式全部 query 用完 → 进入下一模式
-      - 可重跑：已有 file_url 去重；每轮每 query 仍可再 +1 条新的
+      - 可重跑：已有 file_url 去重；每轮每 query 仍可再留 hits_per_query 条新的
 
     精确率过滤：
       路径/仓名噪声来自 config（跨课题通用）；
-      课题锚点 / 假亲缘 / 定义站由 topic + language + 规则自动生成。
+      课题锚点 / 假亲缘 / 定义站由 topic + defaults.language + 规则自动生成。
+    搜索语言：
+      只读 config.yaml → workflow.node_7.search_languages（不影响 defaults.language）。
+      对每种语言把全部模式搜一遍，再换下一种。
     """
     print(f"\n{'='*60}")
-    print(f"🚀 启动 Search_Node | 零日漏洞搜索（每 query 本轮 +1）")
+    print(f"🚀 启动 Search_Node | 零日漏洞搜索")
     print(f"{'='*60}")
 
     try:
         if not topic:
             topic = str(get_default("topic", "") or "")
         config = Node7Config.from_params(language=language, **kwargs)
+        if config.search_scope == "jdk_local":
+            return {
+                "success": False,
+                "error": "本地 JDK 不走 GitHub 搜索。请在 Extract_Node 选择「本地 JDK 源码」。",
+                "search_scope": "jdk_local",
+                "candidates_stem": config.candidates_stem,
+            }
         config.validate()
 
         llm_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
@@ -3899,10 +5642,51 @@ def run_node_7(language: str = "Java", topic: str | None = None, **kwargs) -> Di
 
         rules_raw = _load_json(config.rules_file)
         patterns = rules_raw if isinstance(rules_raw, list) else [rules_raw]
+        repo_names: list[str] = []
+        repo_hits = 8
+        repo_max = 20
+        repo_scan = 15
+        repo_pause = 6.0
+        if config.search_scope == "best_match":
+            repo_names = _topic_repos_for_search(topic or "", language)
+        if repo_names:
+            node7_cfg = get_node_config("node_7") or {}
+            config.candidates_stem = _repo_mode_stem() or config.candidates_stem
+            repo_hits = int(
+                kwargs.get(
+                    "repo_hits_per_round",
+                    node7_cfg.get("repo_hits_per_round", node7_cfg.get("repo_hits_per_pattern", 1)),
+                )
+            )
+            repo_hits = max(1, repo_hits)
+            repo_max = int(node7_cfg.get("repo_max_repos", 20))
+            repo_scan = int(node7_cfg.get("repo_max_per_query", 15))
+            repo_pause = float(node7_cfg.get("repo_search_sleep", 6))
         stem = config.candidates_stem or _node7_candidates_stem()
+        _save_node7_search_scope(config.search_scope, stem)
+        if config.search_scope == "android_app":
+            scope_label = "Android 应用定向（path:app/src/main/cpp|jni）"
+        elif repo_names:
+            scope_label = f"仓库名单 {len(repo_names)} 个 → {stem}_modeN"
+        else:
+            scope_label = "GitHub best match（全库相关度）"
 
         print(f"📋 topic: {topic}")
-        print(f"📋 language: {config.language}")
+        print(f"📋 搜索范围: {scope_label}")
+        if repo_names:
+            print(
+                f"📋 每种模式本轮再收 {repo_hits} 个新文件，"
+                f"已有的仓库跳过，最多新扫 {repo_max} 个，间隔 {repo_pause:g} 秒"
+            )
+        configured_langs = (get_node_config("node_7") or {}).get("search_languages") or []
+        if config.search_scope == "android_app":
+            lang_source = "android_app"
+        elif configured_langs:
+            lang_source = "config.yaml workflow.node_7.search_languages"
+        else:
+            lang_source = "defaults.language"
+        print(f"📋 defaults.language: {language}")
+        print(f"📋 Node 7 搜索语言: {config.search_languages}  ← {lang_source}")
         print(f"📥 已加载 {len(patterns)} 种缺陷模式（{os.path.basename(config.rules_file)}）")
         print(f"   - 规则文件: {config.rules_file}")
         print(f"   - 候选写入: {stem}_modeN_candidates.jsonl")
@@ -3916,12 +5700,18 @@ def run_node_7(language: str = "Java", topic: str | None = None, **kwargs) -> Di
         _apply_node7_topic_filters(config, filters)
 
         print(f"⚙️ 参数配置:")
-        print(f"   - 策略: 每模式遍历全部 query，每条 query 本轮最多 +1")
+        print(
+            f"   - 策略: 每种搜索语言 × 每模式遍历全部 query，"
+            f"每条 query 本轮最多 +{config.hits_per_query}"
+        )
+        print(f"   - Node 7 搜索语言: {config.search_languages}")
         print(f"   - 每模式最多 query: {config.max_queries}")
         print(f"   - LLM 扩写条数: {config.llm_expand_queries}（计入上述 query）")
         print(f"   - 单 query 最多扫描: {config.max_per_query}")
         print(f"   - min_stars: {config.min_stars}")
         print(f"   - query 必含词: {config.query_required_terms or '（无）'}")
+        print(f"   - path: 限定: {config.query_path_qualifiers or '（无）'}")
+        print(f"   - 路径必须包含: {config.path_include_substrings or '（无）'}")
         print(f"   - 路径噪声规则: {len(config.path_exclude_substrings)} 条")
         print(f"   - 假亲缘术语: {config.false_friend_terms or '（无）'}")
         print(f"   - 定义站 basename: {config.definition_basenames or '（无）'}")
@@ -3929,239 +5719,285 @@ def run_node_7(language: str = "Java", topic: str | None = None, **kwargs) -> Di
 
         total_added = 0
         per_mode_stats: list[dict[str, Any]] = []
+        search_languages = list(config.search_languages or [config.language])
 
-        for pattern_index, pattern in enumerate(patterns, 1):
-            pattern_name = pattern.get("misuse_pattern_name", "Unknown")
+        for search_lang in search_languages:
+            config.language = search_lang
+            config.stdlib_path_markers = get_language_stdlib_path_markers(search_lang)
             print(f"\n{'='*60}")
-            print(f"🎯 处理模式 {pattern_index}/{len(patterns)}: {pattern_name}")
+            print(f"🌐 搜索语言 {search_lang}  |  模式 1–{len(patterns)}")
             print(f"{'='*60}")
+            print(f"   - 本语言标准库路径标记: {config.stdlib_path_markers or '（无）'}")
 
-            pattern_rules = RuleBook(
-                raw=pattern,
-                targets=_clean_list(pattern.get("target_frameworks_or_classes")),
-                methods=_clean_list(pattern.get("vulnerable_methods")),
-                key_apis=_clean_list(_pattern_key_apis(pattern)),
-                patterns=[pattern],
-            )
+            for pattern_index, pattern in enumerate(patterns, 1):
+                pattern_name = pattern.get("misuse_pattern_name", "Unknown")
+                print(f"\n{'='*60}")
+                print(f"🎯 处理模式 {pattern_index}/{len(patterns)} [{search_lang}]: {pattern_name}")
+                print(f"{'='*60}")
 
-            mode_candidates_file = _node7_mode_candidates_path(pattern_index, stem)
-
-            visited = _seen_urls(mode_candidates_file)
-            if visited:
-                print(f"💾 已锁定历史候选 {len(visited)} 个 file_url，本轮将跳过。")
-
-            queries, seed_queries, llm_expanded = _build_node7_queries(
-                pattern=pattern,
-                pattern_rules=pattern_rules,
-                config=config,
-                llm_client=llm_client,
-            )
-            print(
-                f"🤖 query 组装: seeds={len(seed_queries)}, "
-                f"LLM扩写={len(llm_expanded)}, 最终={len(queries)}"
-            )
-            for i, q in enumerate(queries, 1):
-                print(f"   [{i}] {q}")
-
-            if not queries:
-                print(f"⚠️ 模式 {pattern_index} 未能生成任何合法 query，跳过")
-                per_mode_stats.append(
-                    {
-                        "pattern_index": pattern_index,
-                        "pattern_name": pattern_name,
-                        "accepted": 0,
-                        "queries_hit": 0,
-                        "queries_miss": 0,
-                        "stop_reason": "no_queries",
-                        "queries_used": 0,
-                        "output_file": mode_candidates_file,
-                    }
+                pattern_rules = RuleBook(
+                    raw=pattern,
+                    targets=_clean_list(pattern.get("target_frameworks_or_classes")),
+                    methods=_clean_list(pattern.get("vulnerable_methods")),
+                    key_apis=_clean_list(_pattern_key_apis(pattern)),
+                    patterns=[pattern],
                 )
-                continue
 
-            accepted = 0
-            queries_hit = 0
-            queries_miss = 0
-            per_query_stats: list[dict[str, Any]] = []
-            anchors = pattern_rules.anchors()
-            pattern_meta = _candidate_pattern_metadata(pattern, pattern_index)
+                mode_candidates_file = _node7_mode_candidates_path(pattern_index, stem)
 
-            for qi, query in enumerate(queries, 1):
-                print(f"🔍 [{qi}/{len(queries)}] Code Search: {query}")
-                scanned = 0
-                got_one = False
-                query_stop = "search_exhausted"
+                visited = _seen_urls(mode_candidates_file)
+                if visited:
+                    print(f"💾 已锁定历史候选 {len(visited)} 个 file_url，本轮将跳过。")
 
-                try:
-                    for result in github_client.search_code(query=query):
-                        if scanned >= config.max_per_query:
-                            query_stop = "scan_cap_reached"
-                            print(
-                                f"  ↪️ 已扫描 {scanned} 条仍无新候选，本 query 记 0，换下一条"
+                if repo_names and search_lang.strip().lower() == str(language).strip().lower():
+                    stat = _node7_search_pattern_in_repos(
+                        github_client=github_client,
+                        config=config,
+                        pattern=pattern,
+                        pattern_index=pattern_index,
+                        pattern_name=pattern_name,
+                        pattern_rules=pattern_rules,
+                        search_lang=search_lang,
+                        repo_names=repo_names,
+                        mode_candidates_file=mode_candidates_file,
+                        visited=visited,
+                        hits_this_round=repo_hits,
+                        max_repos=repo_max,
+                        scan_cap=repo_scan,
+                        pause=repo_pause,
+                    )
+                    total_added += int(stat.get("accepted") or 0)
+                    per_mode_stats.append(stat)
+                    print(
+                        f"📦 模式 {pattern_index} [{search_lang}] "
+                        f"本轮新增 {stat.get('accepted', 0)} 条 -> {mode_candidates_file}"
+                    )
+                    continue
+
+                queries, seed_queries, llm_expanded = _build_node7_queries(
+                    pattern=pattern,
+                    pattern_rules=pattern_rules,
+                    config=config,
+                    llm_client=llm_client,
+                )
+                print(
+                    f"🤖 query 组装: seeds={len(seed_queries)}, "
+                    f"LLM扩写={len(llm_expanded)}, 最终={len(queries)}"
+                )
+                for i, q in enumerate(queries, 1):
+                    print(f"   [{i}] {q}")
+
+                if not queries:
+                    print(f"⚠️ 模式 {pattern_index} 未能生成任何合法 query，跳过")
+                    per_mode_stats.append(
+                        {
+                            "search_language": search_lang,
+                            "pattern_index": pattern_index,
+                            "pattern_name": pattern_name,
+                            "accepted": 0,
+                            "queries_hit": 0,
+                            "queries_miss": 0,
+                            "stop_reason": "no_queries",
+                            "queries_used": 0,
+                            "output_file": mode_candidates_file,
+                        }
+                    )
+                    continue
+
+                accepted = 0
+                queries_hit = 0
+                queries_miss = 0
+                per_query_stats: list[dict[str, Any]] = []
+                anchors = pattern_rules.anchors()
+                pattern_meta = _candidate_pattern_metadata(pattern, pattern_index)
+
+                for qi, query in enumerate(queries, 1):
+                    print(f"🔍 [{qi}/{len(queries)}] Code Search: {query}")
+                    scanned = 0
+                    kept_this_query = 0
+                    quota = config.hits_per_query
+                    query_stop = "search_exhausted"
+
+                    try:
+                        for result in github_client.search_code(query=query):
+                            if scanned >= config.max_per_query:
+                                query_stop = "scan_cap_reached"
+                                if kept_this_query:
+                                    print(
+                                        f"  ↪️ 已扫描 {scanned} 条，本 query 已留 "
+                                        f"{kept_this_query} 条，换下一条"
+                                    )
+                                else:
+                                    print(
+                                        f"  ↪️ 已扫描 {scanned} 条仍无新候选，本 query 记 0，换下一条"
+                                    )
+                                break
+                            scanned += 1
+
+                            repo = result.repository
+                            file_url = result.html_url or ""
+                            file_path = result.path or ""
+                            if not file_url:
+                                continue
+                            if file_url in visited:
+                                print(f"  [{scanned}] 跳过(已存在): {repo.full_name}/{file_path}")
+                                continue
+
+                            # 不依赖 snippet 的过滤先做，少解码
+                            pre_reject = _node7_reject_reason(
+                                repository=repo.full_name,
+                                file_path=file_path,
+                                stars=repo.stargazers_count,
+                                snippet="",  # 假亲缘稍后用真实 snippet 再判
+                                config=config,
                             )
-                            break
-                        scanned += 1
-
-                        repo = result.repository
-                        file_url = result.html_url or ""
-                        file_path = result.path or ""
-                        if not file_url:
-                            continue
-                        if file_url in visited:
-                            print(f"  [{scanned}] 跳过(已存在): {repo.full_name}/{file_path}")
-                            continue
-
-                        # 不依赖 snippet 的过滤先做，少解码
-                        pre_reject = _node7_reject_reason(
-                            repository=repo.full_name,
-                            file_path=file_path,
-                            stars=repo.stargazers_count,
-                            snippet="",  # 假亲缘稍后用真实 snippet 再判
-                            config=config,
-                        )
-                        # 空 snippet 时假亲缘不会触发；stars/路径/定义站会触发
-                        if pre_reject and not pre_reject.startswith("假亲缘:"):
-                            print(
-                                f"  [{scanned}] 跳过({pre_reject}): "
-                                f"{repo.full_name}/{file_path}"
-                            )
-                            continue
-
-                        try:
-                            raw = result.decoded_content
-                        except Exception:
-                            try:
-                                raw = base64.b64decode(result.content)
-                            except Exception:
+                            # 空 snippet 时假亲缘不会触发；stars/路径/定义站会触发
+                            if pre_reject and not pre_reject.startswith("假亲缘:"):
                                 print(
-                                    f"  [{scanned}] 跳过(无法解码): "
+                                    f"  [{scanned}] 跳过({pre_reject}): "
                                     f"{repo.full_name}/{file_path}"
                                 )
                                 continue
 
-                        lines = raw.decode("utf-8", errors="replace").splitlines()
-                        snippet = _build_snippet_for_candidate(
-                            lines, anchors, config.context_lines
-                        )
-                        if not snippet.strip():
-                            print(
-                                f"  [{scanned}] 跳过(空片段): "
-                                f"{repo.full_name}/{file_path}"
-                            )
-                            continue
+                            try:
+                                raw = result.decoded_content
+                            except Exception:
+                                try:
+                                    raw = base64.b64decode(result.content)
+                                except Exception:
+                                    print(
+                                        f"  [{scanned}] 跳过(无法解码): "
+                                        f"{repo.full_name}/{file_path}"
+                                    )
+                                    continue
 
-                        reject = _node7_reject_reason(
-                            repository=repo.full_name,
-                            file_path=file_path,
-                            stars=repo.stargazers_count,
-                            snippet=snippet,
-                            config=config,
-                        )
-                        if reject:
-                            print(
-                                f"  [{scanned}] 跳过({reject}): "
-                                f"{repo.full_name}/{file_path}"
+                            lines = raw.decode("utf-8", errors="replace").splitlines()
+                            snippet = _build_snippet_for_candidate(
+                                lines, anchors, config.context_lines
                             )
-                            continue
+                            if not snippet.strip():
+                                print(
+                                    f"  [{scanned}] 跳过(空片段): "
+                                    f"{repo.full_name}/{file_path}"
+                                )
+                                continue
 
-                        candidate = CodeCandidate(
-                            repository=repo.full_name,
-                            repository_stars=repo.stargazers_count,
-                            repository_forks=repo.forks_count,
-                            repository_updated_at=(
-                                repo.updated_at.isoformat() if repo.updated_at else ""
-                            ),
-                            file_path=file_path,
-                            file_url=file_url,
-                            query=query,
-                            code_snippet=snippet,
-                            known_issue_hits=[],
-                            pattern_index=pattern_meta["pattern_index"],
-                            misuse_pattern_name=pattern_meta["misuse_pattern_name"],
-                            pattern_description=pattern_meta["pattern_description"],
-                            target_frameworks_or_classes=list(
-                                pattern_meta["target_frameworks_or_classes"]
-                            ),
-                            vulnerable_methods=list(pattern_meta["vulnerable_methods"]),
+                            reject = _node7_reject_reason(
+                                repository=repo.full_name,
+                                file_path=file_path,
+                                stars=repo.stargazers_count,
+                                snippet=snippet,
+                                config=config,
+                            )
+                            if reject:
+                                print(
+                                    f"  [{scanned}] 跳过({reject}): "
+                                    f"{repo.full_name}/{file_path}"
+                                )
+                                continue
+
+                            candidate = CodeCandidate(
+                                repository=repo.full_name,
+                                repository_stars=repo.stargazers_count,
+                                repository_forks=repo.forks_count,
+                                repository_updated_at=(
+                                    repo.updated_at.isoformat() if repo.updated_at else ""
+                                ),
+                                file_path=file_path,
+                                file_url=file_url,
+                                query=query,
+                                code_snippet=snippet,
+                                known_issue_hits=[],
+                                pattern_index=pattern_meta["pattern_index"],
+                                misuse_pattern_name=pattern_meta["misuse_pattern_name"],
+                                pattern_description=pattern_meta["pattern_description"],
+                                target_frameworks_or_classes=list(
+                                    pattern_meta["target_frameworks_or_classes"]
+                                ),
+                                vulnerable_methods=list(pattern_meta["vulnerable_methods"]),
                             key_apis=list(pattern_meta["key_apis"]),
                             detection_strategy=pattern_meta["detection_strategy"],
-                        )
-                        record = asdict(candidate)
-                        # Node7 落盘不写 Node9 运行时对齐字段
-                        for _k in (
-                            "candidates_file",
-                            "candidates_stem",
-                            "line_no",
-                            "local_source_path",
-                        ):
-                            record.pop(_k, None)
-                        _append_jsonl(mode_candidates_file, record)
-                        visited.add(file_url)
-                        accepted += 1
-                        total_added += 1
-                        got_one = True
-                        query_stop = "got_one"
-                        print(
-                            f"  [保留+写入] query[{qi}] +1 "
-                            f"(本模式累计 +{accepted}/{len(queries)}) -> "
-                            f"{repo.full_name}/{file_path} "
-                            f"(stars={repo.stargazers_count})"
-                        )
-                        if config.sleep:
-                            time.sleep(config.sleep)
-                        # 本 query 本轮只留 1 条，立刻换下一条 query
-                        break
-                except GithubException as exc:
-                    query_stop = "error"
-                    print(f"⚠️ GitHub 搜索失败: {query} | {exc.status} {exc.data}")
-                except Exception as exc:
-                    query_stop = "error"
-                    print(f"⚠️ GitHub 搜索失败: {query} | {exc}")
+                            search_language=search_lang,
+                            )
+                            record = asdict(candidate)
+                            # Node7 落盘不写 Node9 运行时对齐字段
+                            for _k in (
+                                "candidates_file",
+                                "candidates_stem",
+                                "line_no",
+                                "local_source_path",
+                            ):
+                                record.pop(_k, None)
+                            _append_jsonl(mode_candidates_file, record)
+                            visited.add(file_url)
+                            accepted += 1
+                            total_added += 1
+                            kept_this_query += 1
+                            print(
+                                f"  [保留+写入] query[{qi}] +{kept_this_query}/{quota} "
+                                f"(本模式累计 +{accepted}) -> "
+                                f"{repo.full_name}/{file_path} "
+                                f"(stars={repo.stargazers_count})"
+                            )
+                            if config.sleep:
+                                time.sleep(config.sleep)
+                            if kept_this_query >= quota:
+                                query_stop = "got_quota"
+                                break
+                    except GithubException as exc:
+                        query_stop = "error"
+                        print(f"⚠️ GitHub 搜索失败: {query} | {exc.status} {exc.data}")
+                    except Exception as exc:
+                        query_stop = "error"
+                        print(f"⚠️ GitHub 搜索失败: {query} | {exc}")
 
-                if got_one:
-                    queries_hit += 1
-                else:
-                    queries_miss += 1
-                    if query_stop == "search_exhausted":
-                        print(f"  ⚠️ 本 query 无新候选（结果耗尽或全重复），记 0，继续")
+                    if kept_this_query:
+                        queries_hit += 1
+                    else:
+                        queries_miss += 1
+                        if query_stop == "search_exhausted":
+                            print(f"  ⚠️ 本 query 无新候选（结果耗尽或全重复），记 0，继续")
 
-                per_query_stats.append(
+                    per_query_stats.append(
+                        {
+                            "query": query,
+                            "accepted": kept_this_query,
+                            "scanned": scanned,
+                            "stop_reason": query_stop,
+                        }
+                    )
+
+                print(
+                    f"  ✅ 本模式结束: 新增 {accepted}/{len(queries) * config.hits_per_query} "
+                    f"（命中 query {queries_hit}，未命中 {queries_miss}）"
+                )
+                print(f"📦 模式 {pattern_index} [{search_lang}] 本轮新增 {accepted} 条 -> {mode_candidates_file}")
+                per_mode_stats.append(
                     {
-                        "query": query,
-                        "accepted": 1 if got_one else 0,
-                        "scanned": scanned,
-                        "stop_reason": query_stop,
+                        "search_language": search_lang,
+                        "pattern_index": pattern_index,
+                        "pattern_name": pattern_name,
+                        "accepted": accepted,
+                        "queries_hit": queries_hit,
+                        "queries_miss": queries_miss,
+                        "stop_reason": "queries_exhausted",
+                        "queries_used": len(queries),
+                        "seed_queries": len(seed_queries),
+                        "llm_expanded": len(llm_expanded),
+                        "per_query_stats": per_query_stats,
+                        "output_file": mode_candidates_file,
                     }
                 )
-
-            print(
-                f"  ✅ 本模式结束: 新增 {accepted}/{len(queries)} "
-                f"（命中 query {queries_hit}，未命中 {queries_miss}）"
-            )
-            print(f"📦 模式 {pattern_index} 本轮新增 {accepted} 条 -> {mode_candidates_file}")
-            per_mode_stats.append(
-                {
-                    "pattern_index": pattern_index,
-                    "pattern_name": pattern_name,
-                    "accepted": accepted,
-                    "queries_hit": queries_hit,
-                    "queries_miss": queries_miss,
-                    "stop_reason": "queries_exhausted",
-                    "queries_used": len(queries),
-                    "seed_queries": len(seed_queries),
-                    "llm_expanded": len(llm_expanded),
-                    "per_query_stats": per_query_stats,
-                    "output_file": mode_candidates_file,
-                }
-            )
 
         print(f"\n{'='*60}")
         print(f"✨ Search_Node 执行完毕！")
         print(f"   本轮总新增: {total_added}")
         print(f"   模式数: {len(patterns)}")
+        print(f"   搜索语言: {search_languages}")
         for stat in per_mode_stats:
             print(
-                f"   - mode{stat['pattern_index']} {stat['pattern_name']}: "
+                f"   - [{stat.get('search_language', '')}] "
+                f"mode{stat['pattern_index']} {stat['pattern_name']}: "
                 f"+{stat['accepted']}/{stat.get('queries_used', 0)} "
                 f"(hit={stat.get('queries_hit', 0)}, miss={stat.get('queries_miss', 0)})"
             )
@@ -4169,9 +6005,11 @@ def run_node_7(language: str = "Java", topic: str | None = None, **kwargs) -> Di
             "success": True,
             "candidates_count": total_added,
             "patterns_count": len(patterns),
+            "search_languages": search_languages,
             "per_mode_stats": per_mode_stats,
             "rules_file": config.rules_file,
             "candidates_stem": stem,
+            "search_scope": config.search_scope,
             "topic_filters_file": NODE_7_TOPIC_FILTERS_FILE,
             "query_required_terms": list(config.query_required_terms),
         }
@@ -4180,6 +6018,72 @@ def run_node_7(language: str = "Java", topic: str | None = None, **kwargs) -> Di
         print(f"\n❌ Search_Node 运行失败: {e}")
         return {"success": False, "error": str(e)}
 
+_MAX_NATIVE_FILE_BYTES = 2 * 1024 * 1024
+_C_FAMILY_EXTS = set(_NATIVE_SOURCE_EXTS)
+_DEP_FETCH_KIND = "closure"
+_GITHUB_MISS_CACHE: set[str] = set()
+_JNI_PATH_HINTS = ("/jni", "jni/", "/native/", "/android", "android/", "ndk")
+_SKIP_DEP_PATH_PARTS = (
+    "/src/test/",
+    "/src/tests/",
+    "/example/",
+    "/examples/",
+    "/tutorial/",
+    "/demo/",
+    "/demos/",
+    "/sample/",
+    "/samples/",
+    "/node_modules/",
+    "/__pycache__/",
+    "/javascriptcore/",
+    "/include/wtf/",
+    "/third_party/icu/",
+)
+_JAVA_SKIP_IMPORT_PREFIXES = (
+    "java.",
+    "javax.",
+    "jakarta.",
+    "kotlin.",
+    "android.",
+    "androidx.",
+    "scala.",
+    "groovy.",
+)
+_INCLUDE_QUOTE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+_INCLUDE_ANGLE_RE = re.compile(r"^\s*#\s*include\s+<([^>]+)>", re.MULTILINE)
+_SYSTEM_INCLUDE_PREFIXES = (
+    "sys/",
+    "linux/",
+    "asm/",
+    "asm-generic/",
+    "bits/",
+    "android/",
+    "gles",
+    "egl/",
+    "vulkan/",
+    "mach/",
+    "netinet/",
+    "arpa/",
+    "openssl/",
+    "unicode/",
+)
+_JAVA_PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;?", re.MULTILINE)
+_JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)\s*;", re.MULTILINE)
+_JAVA_NATIVE_RE = re.compile(r"\bnative\s+[\w.<>,\[\]]+\s+\w+\s*\(")
+_JAVA_LOADLIB_RE = re.compile(r"System\.(?:loadLibrary|load)\s*\(")
+_PY_FROM_REL_RE = re.compile(r"^\s*from\s+(\.+)([\w.]*)\s+import", re.MULTILINE)
+_C_SIBLING_EXTS = {
+    ".c": (".h",),
+    ".cc": (".hh", ".h", ".hpp"),
+    ".cpp": (".h", ".hpp", ".hh"),
+    ".cxx": (".hxx", ".h", ".hpp"),
+    ".h": (".c", ".cpp", ".cc"),
+    ".hh": (".cc", ".cpp"),
+    ".hpp": (".cpp", ".cc"),
+    ".hxx": (".cxx", ".cpp"),
+}
+
+
 def _extract_commit_sha_from_github_blob_url(file_url: str) -> str:
     """从 https://github.com/{owner}/{repo}/blob/{sha}/path 提取 commit/blob sha。"""
     if not file_url:
@@ -4187,85 +6091,900 @@ def _extract_commit_sha_from_github_blob_url(file_url: str) -> str:
     m = re.search(r"/blob/([0-9a-fA-F]{7,40})/", file_url)
     return m.group(1) if m else ""
 
+
+def _normalize_repo_path(file_path: str) -> str:
+    return (file_path or "").strip().lstrip("./").replace("\\", "/")
+
+
+def _source_exts() -> set[str]:
+    exts = set(_C_FAMILY_EXTS)
+    table = get_config().get("language_extensions") or {}
+    for val in table.values():
+        ext = str(val or "").strip().lower()
+        if not ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        exts.add(ext)
+    return exts
+
+
+def _is_source_path(path: str) -> bool:
+    return os.path.splitext(path or "")[1].lower() in _source_exts()
+
+
+def _should_skip_dep_path(path: str) -> bool:
+    lower = f"/{_normalize_repo_path(path).lower()}/"
+    return any(part in lower for part in _SKIP_DEP_PATH_PARTS)
+
+
+def _dep_kind(path: str) -> int:
+    """同深度时先处理 C/C++ 头文件依赖，避免 Java import 占满预算。"""
+    ext = os.path.splitext(path or "")[1].lower()
+    return 0 if ext in _C_FAMILY_EXTS else 1
+
+
+def _github_headers(accept: str) -> Dict[str, str]:
+    headers = {"Accept": accept}
+    token = get_github_token()
+    if token:
+        headers["Authorization"] = f"token {token}"
+    return headers
+
+
+def _github_get(
+    url: str,
+    *,
+    accept: str,
+    params: dict | None = None,
+    timeout: int | None = None,
+    retries: int = 3,
+    quiet: bool = False,
+):
+    """GET GitHub API；403 时等待后重试；连接失败按 retries 再试。失败返回 None。"""
+    import requests
+
+    headers = _github_headers(accept)
+    timeout = timeout if timeout is not None else get_github_timeout()
+    proxies = get_requests_proxies()
+    last_error = ""
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        try:
+            response = requests.get(
+                url, headers=headers, params=params, timeout=timeout, proxies=proxies
+            )
+            if response.status_code == 403:
+                wait = _github_cfg.get("rate_limit_wait", 5)
+                print(f"    ⏳ GitHub 403，等待 {wait}s 后重试: {url}")
+                time.sleep(wait)
+                response = requests.get(
+                    url,
+                    headers=headers,
+                    params=params,
+                    timeout=timeout,
+                    proxies=proxies,
+                )
+            return response
+        except Exception as e:
+            last_error = str(e)[:240]
+            if attempt + 1 < attempts:
+                time.sleep(1.0 * (attempt + 1))
+    if not quiet:
+        print(f"    ⚠️ GitHub 请求异常: {url} - {last_error}")
+    return None
+
+
+def _download_repo_file_status(
+    repository: str,
+    file_path: str,
+    dest_dir: str,
+    ref: str = "",
+    *,
+    log_failures: bool = True,
+    retries: int = 3,
+    timeout: int | None = None,
+    fallback_no_ref: bool = True,
+    quiet: bool = False,
+) -> tuple[str, str]:
+    """
+    下载仓库中的单个文件。返回 (本地路径, status)。
+    status: cached | downloaded | missing | error
+    """
+    file_path = _normalize_repo_path(file_path)
+    if not repository or not file_path or ".." in file_path.split("/"):
+        return "", "error"
+
+    local_path = os.path.join(dest_dir, *file_path.split("/"))
+    if os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
+        return local_path, "cached"
+
+    miss_key = f"{repository}:{file_path}"
+    if miss_key in _GITHUB_MISS_CACHE:
+        return "", "missing"
+
+    api_url = f"https://api.github.com/repos/{repository}/contents/{file_path}"
+    params = {"ref": ref} if ref else None
+    response = _github_get(
+        api_url,
+        accept="application/vnd.github.v3.raw",
+        params=params,
+        timeout=timeout,
+        retries=retries,
+        quiet=quiet,
+    )
+    if (
+        fallback_no_ref
+        and response is not None
+        and response.status_code == 404
+        and ref
+    ):
+        response = _github_get(
+            api_url,
+            accept="application/vnd.github.v3.raw",
+            timeout=timeout,
+            retries=retries,
+            quiet=quiet,
+        )
+    if response is None:
+        if log_failures:
+            print(f"    ⚠️ 下载失败 (err): {repository}/{file_path}")
+        return "", "error"
+    if response.status_code == 404:
+        _GITHUB_MISS_CACHE.add(miss_key)
+        return "", "missing"
+    if response.status_code != 200:
+        if log_failures:
+            print(f"    ⚠️ 下载失败 ({response.status_code}): {repository}/{file_path}")
+        return "", "error"
+
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    with open(local_path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(response.text)
+    return local_path, "downloaded"
+
+
 def _download_repo_file_to_dir(
     repository: str,
     file_path: str,
     dest_dir: str,
     ref: str = "",
 ) -> str:
-    """
-    下载仓库中的单个文件到 dest_dir（扁平保存 basename）。
-    可选 ref=commit sha。成功返回本地路径，失败返回空串。
-    """
-    import requests
+    """下载仓库中的单个文件。成功返回本地路径，失败返回空串。已存在则复用。"""
+    local, _status = _download_repo_file_status(repository, file_path, dest_dir, ref=ref)
+    return local
 
-    file_path = (file_path or "").strip().lstrip("./")
-    if not repository or not file_path or ".." in file_path:
+
+def _migrate_flat_hit_file(line_dir: str, file_path: str) -> str:
+    """旧版扁平文件名迁到仓库相对路径；没有扁平文件则返回空串。"""
+    file_path = _normalize_repo_path(file_path)
+    if not file_path:
         return ""
+    nested = os.path.join(line_dir, *file_path.split("/"))
+    if os.path.isfile(nested) and os.path.getsize(nested) > 0:
+        return nested
+    flat = os.path.join(line_dir, os.path.basename(file_path))
+    alt = os.path.join(line_dir, file_path.replace("/", "_"))
+    src = ""
+    for candidate in (flat, alt):
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            src = candidate
+            break
+    if not src:
+        return ""
+    os.makedirs(os.path.dirname(nested), exist_ok=True)
+    if os.path.abspath(src) != os.path.abspath(nested):
+        shutil.copy2(src, nested)
+    return nested
 
-    github_token = get_github_token()
-    headers = {"Accept": "application/vnd.github.v3.raw"}
-    if github_token:
-        headers["Authorization"] = f"token {github_token}"
 
-    api_url = f"https://api.github.com/repos/{repository}/contents/{file_path}"
+def _list_github_dir_entries(
+    repository: str,
+    dir_path: str,
+    ref: str = "",
+) -> tuple[list[dict], bool]:
+    """列出目录（非递归）。返回 (entries, ok)。404 算 ok（空目录）；网络/其它错误 ok=False。"""
+    dir_path = _normalize_repo_path(dir_path)
+    if not repository:
+        return [], False
+    api_url = (
+        f"https://api.github.com/repos/{repository}/contents/{dir_path}"
+        if dir_path
+        else f"https://api.github.com/repos/{repository}/contents"
+    )
     params = {"ref": ref} if ref else None
-    try:
-        response = requests.get(
-            api_url, headers=headers, params=params, timeout=get_github_timeout()
-        )
-        if response.status_code == 404 and ref:
-            # ref 失效时回退默认分支
-            response = requests.get(api_url, headers=headers, timeout=get_github_timeout())
-        if response.status_code == 403:
-            time.sleep(_github_cfg.get("rate_limit_wait", 5))
-            response = requests.get(
-                api_url, headers=headers, params=params, timeout=get_github_timeout()
-            )
-        if response.status_code != 200:
-            print(f"    ⚠️ 下载失败 ({response.status_code}): {repository}/{file_path}")
-            return ""
+    response = _github_get(
+        api_url, accept="application/vnd.github+json", params=params
+    )
+    if response is None:
+        return [], False
+    if response.status_code == 404:
+        return [], True
+    if response.status_code != 200:
+        return [], False
+    data = response.json()
+    if isinstance(data, dict):
+        return [data], True
+    if isinstance(data, list):
+        return data, True
+    return [], True
 
-        os.makedirs(dest_dir, exist_ok=True)
-        local_name = os.path.basename(file_path)
-        local_path = os.path.join(dest_dir, local_name)
-        if os.path.exists(local_path):
-            alt_name = file_path.replace("/", "_")
-            local_path = os.path.join(dest_dir, alt_name)
 
-        with open(local_path, "w", encoding="utf-8", errors="replace") as f:
-            f.write(response.text)
-        return local_path
-    except Exception as e:
-        print(f"    ⚠️ 下载异常: {repository}/{file_path} - {str(e)[:80]}")
+def _java_source_root(repo_path: str, text: str = "") -> str:
+    """Maven/Gradle 惯例目录，或按 package 声明反推源码根。"""
+    path = _normalize_repo_path(repo_path)
+    for marker in ("src/main/java/", "src/java/", "src/main/kotlin/"):
+        if marker in path:
+            return path.split(marker)[0] + marker.rstrip("/")
+    pkg_m = _JAVA_PACKAGE_RE.search(text or "")
+    if not pkg_m:
         return ""
+    pkg_path = pkg_m.group(1).replace(".", "/")
+    suffix = f"{pkg_path}/{os.path.basename(path)}"
+    if path.endswith("/" + suffix):
+        return path[: -(len(suffix) + 1)]
+    if path == suffix:
+        return ""
+    return ""
 
-def run_node_8(sleep: float = None) -> Dict[str, Any]:
-    """节点 8 入口：下载 {candidates_stem}_mode*_candidates.jsonl 对应源文件。"""
+
+def _is_system_c_include(include_path: str) -> bool:
+    """系统/NDK 头不下。带路径且不像系统前缀的，当仓库内头文件。"""
+    p = (include_path or "").replace("\\", "/").lstrip("./")
+    if not p or "/" not in p:
+        return True
+    lower = p.lower()
+    return any(lower.startswith(pref) for pref in _SYSTEM_INCLUDE_PREFIXES)
+
+
+def _is_likely_native_dir_name(name: str) -> bool:
+    n = (name or "").strip().lower()
+    if n in {"jni", "native", "cpp", "c", "cc", "cxx", "ndk", "source", "core"}:
+        return True
+    return n.endswith(("_core", "_native", "_jni", "_cpp"))
+
+
+def _native_scan_root(hit_path: str) -> str:
+    """Android/Java 模块外侧：android/ 前面那一层，常是仓库根。"""
+    path = _normalize_repo_path(hit_path)
+    m = re.search(r"(^|/)android(/|$)", path)
+    if m:
+        return path[: m.start()].rstrip("/")
+    for marker in ("src/main/java", "src/main/kotlin"):
+        if marker in path:
+            return path.split(marker)[0].rstrip("/")
+    return ""
+
+
+# Java 源码树 ↔ native 树对偶（布局惯例，不是课题）。
+# share/classes 只用于同名文件映射，不要放进 mapped_dirs 做递归下载。
+_JAVA_NATIVE_PATH_SWAPS = (
+    ("src/main/java/", "src/main/jni/"),
+    ("src/main/java/", "src/main/cpp/"),
+    ("src/main/java/", "src/main/c/"),
+    ("src/main/java/", "src/main/native/"),
+    ("src/main/kotlin/", "src/main/jni/"),
+    ("src/main/kotlin/", "src/main/cpp/"),
+    ("src/main/kotlin/", "src/main/native/"),
+    ("share/classes/", "share/native/"),
+)
+_NATIVE_PEER_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h")
+
+
+def _java_native_mapped_dirs(hit_path: str) -> list[str]:
+    """Maven/Gradle 旁常见 native/jni 目录。不含 share/native（避免整棵 JDK native 树）。"""
+    hit_path = _normalize_repo_path(hit_path)
+    parent = hit_path.rsplit("/", 1)[0] if "/" in hit_path else ""
+    out: list[str] = []
+    seen = {parent}
+
+    def add(path: str) -> None:
+        path = _normalize_repo_path(path).rstrip("/")
+        if path and path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    for java_root, native_root in (
+        ("src/main/java", "src/main/jni"),
+        ("src/main/java", "src/main/cpp"),
+        ("src/main/java", "src/main/c"),
+        ("src/main/java", "src/main/native"),
+        ("src/main/kotlin", "src/main/jni"),
+        ("src/main/kotlin", "src/main/cpp"),
+        ("src/main/kotlin", "src/main/native"),
+    ):
+        if java_root in hit_path:
+            prefix = hit_path.split(java_root)[0]
+            add(prefix + native_root)
+            add(prefix.rstrip("/") + "/jni" if prefix else "jni")
+            add(prefix.rstrip("/") + "/cpp" if prefix else "cpp")
+            add(prefix.rstrip("/") + "/native" if prefix else "native")
+    return out
+
+
+def _java_native_peer_paths(java_path: str) -> list[str]:
+    """把 Foo.java 映射成对偶 native 树上的 Foo.c/.cpp/.h（不 JNI 改名）。"""
+    path = _normalize_repo_path(java_path)
+    stem, ext = os.path.splitext(os.path.basename(path))
+    if ext.lower() not in {".java", ".kt"} or not stem:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(cand: str) -> None:
+        cand = _normalize_repo_path(cand)
+        if cand and cand not in seen and ".." not in cand.split("/"):
+            seen.add(cand)
+            out.append(cand)
+
+    for java_root, native_root in _JAVA_NATIVE_PATH_SWAPS:
+        if java_root not in path:
+            continue
+        swapped = path.replace(java_root, native_root, 1)
+        base = os.path.splitext(swapped)[0]
+        native_dir = swapped.rsplit("/", 1)[0] if "/" in swapped else ""
+        for peer_ext in _NATIVE_PEER_EXTS:
+            add(base + peer_ext)
+            if native_dir:
+                add(f"{native_dir}/{stem}{peer_ext}")
+    return out
+
+
+def _java_dual_native_roots(java_path: str) -> list[str]:
+    """对偶 native 根目录，例如 share/classes → share/native。"""
+    path = _normalize_repo_path(java_path)
+    roots: list[str] = []
+    seen: set[str] = set()
+    for java_root, native_root in _JAVA_NATIVE_PATH_SWAPS:
+        if java_root not in path:
+            continue
+        prefix = path.split(java_root, 1)[0]
+        cand = _normalize_repo_path(prefix + native_root.rstrip("/")).rstrip("/")
+        if cand and cand not in seen:
+            seen.add(cand)
+            roots.append(cand)
+    return roots
+
+
+def _list_same_stem_native_peers(
+    repository: str,
+    java_path: str,
+    ref: str,
+    *,
+    budget: int,
+    listed_cache: dict,
+) -> tuple[list[str], bool]:
+    """
+    列对偶 native 根下一层：同名源码，或子目录里的同名文件。
+    不递归（OpenJDK share/native/libjava/ClassLoader.c 靠这一层）。
+    """
+    if budget <= 0:
+        return [], True
+    stem = os.path.splitext(os.path.basename(_normalize_repo_path(java_path)))[0]
+    if not stem:
+        return [], True
+    found: list[str] = []
+    seen: set[str] = set()
+    ok = True
+
+    def add(cand: str) -> None:
+        cand = _normalize_repo_path(cand)
+        if not cand or cand in seen or _should_skip_dep_path(cand):
+            return
+        if not _is_source_path(cand):
+            return
+        seen.add(cand)
+        found.append(cand)
+
+    for native_root in _java_dual_native_roots(java_path):
+        if len(found) >= budget:
+            break
+        cache_key = ("dual", native_root)
+        if cache_key not in listed_cache:
+            print(f"   🔎 列对偶 native 根 (一层): {native_root}")
+            listed_cache[cache_key] = _list_github_dir_entries(
+                repository, native_root, ref
+            )
+        entries, list_ok = listed_cache[cache_key]
+        if not list_ok:
+            ok = False
+            continue
+        for entry in entries:
+            if len(found) >= budget:
+                break
+            entry_path = _normalize_repo_path(entry.get("path") or "")
+            name = entry.get("name") or (
+                entry_path.rsplit("/", 1)[-1] if entry_path else ""
+            )
+            etype = entry.get("type") or ""
+            if etype == "file":
+                if os.path.splitext(name)[0] == stem:
+                    add(entry_path)
+            elif etype == "dir" and entry_path:
+                for peer_ext in _NATIVE_PEER_EXTS:
+                    add(f"{entry_path}/{stem}{peer_ext}")
+    return found, ok
+
+
+def _discover_native_sibling_dirs(repository: str, hit_path: str, ref: str) -> list[str]:
+    """列出 android/ 兄弟目录里像 jni、*_core 的 native 树。"""
+    root = _native_scan_root(hit_path)
+    entries, ok = _list_github_dir_entries(repository, root, ref)
+    if not ok:
+        return []
+    found: list[str] = []
+    for entry in entries:
+        if (entry.get("type") or "") != "dir":
+            continue
+        entry_path = _normalize_repo_path(entry.get("path") or "")
+        name = entry_path.rsplit("/", 1)[-1] if entry_path else (entry.get("name") or "")
+        if _is_likely_native_dir_name(name):
+            found.append(entry_path)
+    return found
+
+
+def _sibling_repo_paths(repo_path: str) -> list[str]:
+    path = _normalize_repo_path(repo_path)
+    if not path or "/" not in path:
+        dirname, name = "", path
+    else:
+        dirname, name = path.rsplit("/", 1)
+    stem, ext = os.path.splitext(name)
+    ext = ext.lower()
+    if not stem:
+        return []
+    if ext in _C_SIBLING_EXTS:
+        extra_exts = _C_SIBLING_EXTS[ext]
+    elif ext in {".java", ".kt"}:
+        extra_exts = tuple(e for e in (".java", ".kt") if e != ext)
+    else:
+        extra_exts = ()
+    out = []
+    for other in extra_exts:
+        cand = f"{dirname}/{stem}{other}" if dirname else f"{stem}{other}"
+        out.append(cand)
+    return out
+
+
+def _resolve_c_include_candidates(from_path: str, include_path: str) -> list[str]:
+    include_path = include_path.replace("\\", "/").lstrip("./")
+    if not include_path or include_path.startswith("<"):
+        return []
+    from_path = _normalize_repo_path(from_path)
+    from_dir = from_path.rsplit("/", 1)[0] if "/" in from_path else ""
+    cands: list[str] = []
+    seen = set()
+
+    def add(path: str) -> None:
+        path = _normalize_repo_path(path)
+        if path and path not in seen and ".." not in path.split("/"):
+            seen.add(path)
+            cands.append(path)
+
+    if from_dir:
+        add(f"{from_dir}/{include_path}")
+    else:
+        add(include_path)
+    parts = from_dir.split("/") if from_dir else []
+    if "/" in include_path:
+        include_roots = {"source", "src", "include", "inc", "jni", "native", "cpp", "c", "cc"}
+        for i in range(len(parts), -1, -1):
+            root = "/".join(parts[:i])
+            leaf = parts[i - 1].lower() if i else ""
+            if i == 0 or leaf in include_roots:
+                add(f"{root}/{include_path}" if root else include_path)
+    return cands
+
+
+def _extract_repo_refs(repo_path: str, text: str, *, list_same_dir: bool = False) -> list[str]:
+    """按文件语言抽出仓库内可能依赖的路径（尚未确认是否存在）。"""
+    path = _normalize_repo_path(repo_path)
+    ext = os.path.splitext(path)[1].lower()
+    refs: list[str] = []
+    seen = set()
+
+    def add(cand: str) -> None:
+        cand = _normalize_repo_path(cand)
+        if not cand or cand == path or cand in seen or _should_skip_dep_path(cand):
+            return
+        if not cand.endswith("/") and not _is_source_path(cand):
+            return
+        seen.add(cand)
+        refs.append(cand)
+
+    for sib in _sibling_repo_paths(path):
+        # C/C++ 同名 .hpp/.hh/.cc 猜测会在 GitHub 上打出大量 404/超时，只保留 Java/Kotlin 对偶。
+        if ext in {".java", ".kt"}:
+            add(sib)
+
+    if ext in _C_FAMILY_EXTS:
+        for m in _INCLUDE_QUOTE_RE.finditer(text or ""):
+            for cand in _resolve_c_include_candidates(path, m.group(1)):
+                add(cand)
+        for m in _INCLUDE_ANGLE_RE.finditer(text or ""):
+            inc = m.group(1)
+            if _is_system_c_include(inc):
+                continue
+            for cand in _resolve_c_include_candidates(path, inc):
+                add(cand)
+        return refs
+
+    if ext in {".java", ".kt"}:
+        root = _java_source_root(path, text or "")
+        dirname = path.rsplit("/", 1)[0] if "/" in path else ""
+        if list_same_dir and dirname:
+            add(dirname.rstrip("/") + "/")
+        for m in _JAVA_IMPORT_RE.finditer(text or ""):
+            imp = m.group(1).strip()
+            if not imp or any(imp.startswith(p) for p in _JAVA_SKIP_IMPORT_PREFIXES):
+                continue
+            if not root:
+                continue
+            if imp.endswith(".*"):
+                pkg = imp[:-2].replace(".", "/")
+                add(f"{root}/{pkg}/")
+            else:
+                add(f"{root}/{imp.replace('.', '/')}.java")
+                if ext == ".kt":
+                    add(f"{root}/{imp.replace('.', '/')}.kt")
+        for peer in _java_native_peer_paths(path):
+            add(peer)
+        if _JAVA_NATIVE_RE.search(text or "") or _JAVA_LOADLIB_RE.search(text or ""):
+            for mapped in _java_native_mapped_dirs(path):
+                add(mapped.rstrip("/") + "/")
+        return refs
+
+    if ext == ".py":
+        parts = path.split("/")
+        parent = parts[:-1]
+        for m in _PY_FROM_REL_RE.finditer(text or ""):
+            dots, rest = m.group(1), (m.group(2) or "").strip()
+            up = max(0, len(dots) - 1)
+            base = parent[:-up] if up and up <= len(parent) else parent
+            if rest:
+                base = list(base) + rest.split(".")
+            rel = "/".join(p for p in base if p)
+            if rel:
+                add(f"{rel}.py")
+                add(f"{rel}/__init__.py")
+        return refs
+
+    if ext == ".go":
+        dirname = path.rsplit("/", 1)[0] if "/" in path else ""
+        if list_same_dir and dirname:
+            add(dirname.rstrip("/") + "/")
+        return refs
+
+    return refs
+
+
+def _local_source_relpaths(line_dir: str) -> list[str]:
+    if not os.path.isdir(line_dir):
+        return []
+    rels: list[str] = []
+    for root, dirs, files in os.walk(line_dir):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if name.startswith(".") or not _is_source_path(name):
+                continue
+            full = os.path.join(root, name)
+            rels.append(os.path.relpath(full, line_dir).replace("\\", "/"))
+    rels.sort()
+    return rels
+
+
+def _collect_source_files_in_dir(
+    repository: str,
+    dir_path: str,
+    ref: str,
+    *,
+    recursive: bool,
+    budget: int,
+) -> tuple[list[str], bool]:
+    """列出 GitHub 目录中的源码文件。返回 (paths, ok)。"""
+    if budget <= 0:
+        return [], True
+    found: list[str] = []
+    start = _normalize_repo_path(dir_path).rstrip("/")
+    queue = [start]
+    seen_dirs: set[str] = set()
+    ok = True
+    while queue and len(found) < budget:
+        current = queue.pop(0)
+        if current in seen_dirs:
+            continue
+        seen_dirs.add(current)
+        entries, list_ok = _list_github_dir_entries(repository, current, ref)
+        if not list_ok:
+            ok = False
+            continue
+        for entry in entries:
+            if len(found) >= budget:
+                break
+            entry_path = _normalize_repo_path(entry.get("path") or "")
+            entry_type = entry.get("type") or ""
+            size = int(entry.get("size") or 0)
+            if _should_skip_dep_path(entry_path):
+                continue
+            if entry_type == "file" and _is_source_path(entry_path):
+                if size <= _MAX_NATIVE_FILE_BYTES:
+                    found.append(entry_path)
+            elif recursive and entry_type == "dir" and entry_path:
+                queue.append(entry_path)
+    return found, ok
+
+
+def _should_expand_c_deps(current: str, hit_path: str) -> bool:
+    """C/C++ 只从命中文件和 jni/native/android 路径继续追 include。"""
+    current = _normalize_repo_path(current)
+    hit_path = _normalize_repo_path(hit_path)
+    if not current:
+        return False
+    if current == hit_path:
+        return True
+    lower = f"/{current.lower()}/"
+    return any(hint in lower for hint in _JNI_PATH_HINTS)
+
+
+def _fetch_dependency_closure(
+    repository: str,
+    hit_path: str,
+    ref: str,
+    line_dir: str,
+    *,
+    max_files: int,
+    max_depth: int,
+    sleep: float,
+) -> tuple[int, bool, bool]:
+    """
+    从命中文件出发，按语言补仓库内邻近依赖。
+    返回 (新下载数, 网络是否顺利, 是否触顶截断)。
+    """
+    hit_path = _normalize_repo_path(hit_path)
+    seen: set[str] = set()
+    heap: list[tuple[int, int, int, str]] = []
+    seq = 0
+
+    def enqueue(path: str, depth: int) -> None:
+        nonlocal seq
+        path = _normalize_repo_path(path)
+        if not path or path in seen or _should_skip_dep_path(path):
+            return
+        seen.add(path)
+        seq += 1
+        heapq.heappush(heap, (depth, _dep_kind(path), seq, path))
+
+    enqueue(hit_path, 0)
+
+    downloaded = 0
+    fetch_ok = True
+    truncated = False
+    extra_budget = max(0, max_files)
+    native_mapped_cache: dict[str, set[str]] = {}
+    listed_cache: dict[tuple[str, bool], tuple[list[str], bool]] = {}
+
+    while heap:
+        if downloaded >= extra_budget:
+            truncated = True
+            break
+        depth, _kind, _seq, current = heapq.heappop(heap)
+        if depth > max_depth:
+            truncated = True
+            continue
+        local = os.path.join(line_dir, *current.split("/")) if current else ""
+        if not local:
+            continue
+        if not (os.path.isfile(local) and os.path.getsize(local) > 0):
+            saved, status = _download_repo_file_status(
+                repository,
+                current,
+                line_dir,
+                ref=ref,
+                log_failures=False,
+                retries=1,
+                timeout=8,
+                fallback_no_ref=False,
+                quiet=True,
+            )
+            if status == "error":
+                fetch_ok = False
+                continue
+            if status == "missing" or not saved:
+                continue
+            if status == "downloaded":
+                downloaded += 1
+                print(f"   ✅ 依赖 -> {current}")
+                if sleep:
+                    time.sleep(sleep)
+            local = saved
+        try:
+            with open(local, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        # 只从命中文件和 C/C++ 邻近路径继续追依赖：Java import 只下一层
+        if current != hit_path and _dep_kind(current) != 0:
+            continue
+        if _dep_kind(current) == 0 and not _should_expand_c_deps(current, hit_path):
+            continue
+        if current not in native_mapped_cache:
+            native_mapped_cache[current] = {
+                _normalize_repo_path(p).rstrip("/")
+                for p in _java_native_mapped_dirs(current)
+            }
+        for ref_path in _extract_repo_refs(current, text):
+            if ref_path.endswith("/"):
+                dir_path = ref_path.rstrip("/")
+                recursive = dir_path in native_mapped_cache[current]
+                remain = max(0, extra_budget - downloaded)
+                if remain <= 0:
+                    truncated = True
+                    continue
+                cache_key = (dir_path, recursive)
+                if cache_key not in listed_cache:
+                    print(f"   🔎 列目录{' (递归)' if recursive else ''}: {dir_path}")
+                    listed_cache[cache_key] = _collect_source_files_in_dir(
+                        repository,
+                        dir_path,
+                        ref,
+                        recursive=recursive,
+                        budget=remain,
+                    )
+                listed, list_ok = listed_cache[cache_key]
+                if not list_ok:
+                    fetch_ok = False
+                for child in listed:
+                    enqueue(child, depth + 1)
+                continue
+            enqueue(ref_path, depth + 1)
+        ext = os.path.splitext(current)[1].lower()
+        if ext in {".java", ".kt"}:
+            remain = max(0, extra_budget - downloaded)
+            if remain <= 0:
+                truncated = True
+            else:
+                peers, list_ok = _list_same_stem_native_peers(
+                    repository,
+                    current,
+                    ref,
+                    budget=remain,
+                    listed_cache=listed_cache,
+                )
+                if not list_ok:
+                    fetch_ok = False
+                for child in peers:
+                    enqueue(child, depth + 1)
+        if current == hit_path and ext in {".java", ".kt"}:
+            if _JAVA_NATIVE_RE.search(text or "") or _JAVA_LOADLIB_RE.search(text or ""):
+                remain = max(0, extra_budget - downloaded)
+                if remain <= 0:
+                    truncated = True
+                else:
+                    for sibling in _discover_native_sibling_dirs(repository, current, ref):
+                        cache_key = (sibling, True)
+                        if cache_key not in listed_cache:
+                            print(f"   🔎 列 native 树 (递归): {sibling or '/'}")
+                            listed_cache[cache_key] = _collect_source_files_in_dir(
+                                repository,
+                                sibling,
+                                ref,
+                                recursive=True,
+                                budget=remain,
+                            )
+                        listed, list_ok = listed_cache[cache_key]
+                        if not list_ok:
+                            fetch_ok = False
+                        for child in listed:
+                            enqueue(child, depth + 1)
+                        remain = max(0, extra_budget - downloaded)
+                        if remain <= 0:
+                            truncated = True
+                            break
+    if heap:
+        truncated = True
+    return downloaded, fetch_ok, truncated
+
+
+def _local_native_relpaths(line_dir: str) -> list[str]:
+    """兼容旧字段名：目录内全部源码相对路径（不限 C/C++）。"""
+    return _local_source_relpaths(line_dir)
+
+
+def run_node_8(
+    sleep: float = None,
+    max_native_files: int = None,
+    max_dep_files: int = None,
+    max_dep_depth: int = None,
+    max_dep_rounds: int = None,
+    force_native_fetch: bool = None,
+    skip_if_hit_exists: bool = None,
+    search_scope: str | None = None,
+    **_kwargs,
+) -> Dict[str, Any]:
+    """节点 8 入口：下载命中文件，再按语言补仓库内依赖。"""
+    if search_scope is None:
+        search_scope = _kwargs.get("search_scope")
+    if search_scope is not None:
+        _activate_search_scope(search_scope)
     node8_cfg = get_node_config("node_8") or {}
     node7_cfg = get_node_config("node_7") or {}
     if sleep is None:
         sleep = float(node8_cfg.get("sleep", node7_cfg.get("sleep", 0.8)))
-    return ensure_node8_source_codes(sleep=sleep)
+    if max_dep_files is None:
+        max_dep_files = int(
+            node8_cfg.get("max_dep_files")
+            or max_native_files
+            or node8_cfg.get("max_native_files")
+            or 200
+        )
+    if max_dep_depth is None:
+        max_dep_depth = int(node8_cfg.get("max_dep_depth") or 8)
+    if max_dep_rounds is None:
+        max_dep_rounds = int(node8_cfg.get("max_dep_rounds") or 4)
+    if force_native_fetch is None:
+        force_native_fetch = bool(node8_cfg.get("force_native_fetch", False))
+    if skip_if_hit_exists is None:
+        skip_if_hit_exists = bool(node8_cfg.get("skip_if_hit_exists", True))
+    return ensure_node8_source_codes(
+        sleep=sleep,
+        max_dep_files=max_dep_files,
+        max_dep_depth=max_dep_depth,
+        max_dep_rounds=max_dep_rounds,
+        force_native_fetch=force_native_fetch,
+        skip_if_hit_exists=skip_if_hit_exists,
+        candidates_stem=_node7_candidates_stem(),
+    )
 
-def ensure_node8_source_codes(sleep: float = 0.8) -> Dict[str, Any]:
+
+def ensure_node8_source_codes(
+    sleep: float = 0.8,
+    max_native_files: int = None,
+    max_dep_files: int = 200,
+    max_dep_depth: int = 8,
+    max_dep_rounds: int = 4,
+    force_native_fetch: bool = False,
+    skip_if_hit_exists: bool = True,
+    candidates_stem: str | None = None,
+) -> Dict[str, Any]:
     """
     扫描所有 {candidates_stem}_mode*_candidates.jsonl：
       node_8_source_code/
         {stem}_mode{N}_candidates/
           {行号}/
-            <basename(file_path)>
+            {仓库相对路径...}
 
-    - source_code == True 且目标目录已有文件：跳过
-    - 否则按 repository + file_path 下载（优先 file_url 中的 commit sha）
-    - 成功则 source_code=True，并写 local_source_path / local_source_dir
-    - 写回各 jsonl
+    - 下载 GitHub 命中文件（保留相对路径）
+    - 再按文件语言补依赖闭包（include / 同包 / 相对导入 / 同名兄弟）
+    - 行目录里已有命中文件：默认整行跳过
+    - skip_if_hit_exists：命中文件在磁盘就跳过，不再补整个工程 include
+    - force_native_fetch：命中文件在但 jsonl 仍标未完成时，只补依赖、不重下命中文件
+    - 写回 local_source_path / local_source_dir / native_files / native_fetch_done
     """
+    if max_native_files is not None and max_dep_files == 200:
+        max_dep_files = int(max_native_files)
+    try:
+        import sys
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     print(f"\n{'='*60}")
-    print(f"📥 CandidateCode_Node | 下载候选源码")
+    print(f"📥 CandidateCode_Node | 下载候选源码 + 按语言补依赖")
     print(f"{'='*60}")
 
-    stem = _node7_candidates_stem()
+    stem = candidates_stem or _node7_candidates_stem()
+    scope = _normalize_node7_search_scope(
+        _load_node7_search_scope().get("search_scope")
+    )
+    if scope == "jdk_local":
+        print("📋 搜索范围: 本地 JDK 源码")
+        print("❌ 本地 JDK 已在磁盘上，不下载、不改写候选文件。请运行 Extract_Node 并选择本地 JDK。")
+        return {
+            "success": False,
+            "error": "本地 JDK 源码已在磁盘上，不用 CandidateCode_Node 下载。",
+            "search_scope": scope,
+            "candidates_stem": stem,
+        }
+    print(f"📋 搜索范围: {_search_scope_label(scope)}")
     candidates_files = _list_node7_mode_candidate_files(stem)
     if not candidates_files:
         glob_pat = os.path.join(BASE_DIR, f"{stem}_mode*_candidates.jsonl")
@@ -4274,16 +6993,19 @@ def ensure_node8_source_codes(sleep: float = 0.8) -> Dict[str, Any]:
 
     os.makedirs(NODE_8_SOURCE_DIR, exist_ok=True)
     print(f"📂 源码根目录: {NODE_8_SOURCE_DIR}")
+    print(f"📋 候选前缀: {stem}_modeN_candidates.jsonl")
     print(f"📋 候选文件数: {len(candidates_files)}")
+    print(f"   依赖安全阀: 每轮最多 {max_dep_files} 个 / 深度 {max_dep_depth} / 最多 {max_dep_rounds} 轮  强制补全: {force_native_fetch}  命中即跳过: {skip_if_hit_exists}")
 
     total = 0
     skipped = 0
     newly_true = 0
     still_false = 0
+    native_downloaded = 0
     per_file_stats: list[dict[str, Any]] = []
 
     for cand_file in candidates_files:
-        base_name = os.path.splitext(os.path.basename(cand_file))[0]  # node_7_mode1_candidates
+        base_name = os.path.splitext(os.path.basename(cand_file))[0]
         mode_dir = os.path.join(NODE_8_SOURCE_DIR, base_name)
         os.makedirs(mode_dir, exist_ok=True)
 
@@ -4303,30 +7025,52 @@ def ensure_node8_source_codes(sleep: float = 0.8) -> Dict[str, Any]:
         file_skipped = 0
         file_ok = 0
         file_fail = 0
+        file_native = 0
+
+        def _flush_candidates() -> None:
+            with open(cand_file, "w", encoding="utf-8") as out:
+                for item in rows:
+                    out.write(json.dumps(item, ensure_ascii=False) + "\n")
 
         for line_no, row in enumerate(rows, start=1):
             total += 1
             repo = row.get("repository", "")
-            file_path = row.get("file_path", "")
+            file_path = _normalize_repo_path(row.get("file_path", ""))
             file_url = row.get("file_url", "")
             line_dir = os.path.join(mode_dir, str(line_no))
+            hit_local = (
+                os.path.join(line_dir, *file_path.split("/")) if file_path else ""
+            )
+
+            already_complete = (
+                bool(row.get("native_fetch_done"))
+                and row.get("dep_fetch_kind") == _DEP_FETCH_KIND
+            )
+            migrated = _migrate_flat_hit_file(line_dir, file_path)
+            hit_exists = bool(migrated) or bool(hit_local and os.path.isfile(hit_local))
+            resume_deps_only = (
+                hit_exists
+                and force_native_fetch
+                and not skip_if_hit_exists
+                and row.get("source_code") is True
+                and not already_complete
+            )
+
             print(f"\n—— [{line_no}/{len(rows)}] {repo}/{file_path}")
 
-            # 已成功且目录非空：跳过
-            existing_files = []
-            if os.path.isdir(line_dir):
-                existing_files = [
-                    n for n in os.listdir(line_dir)
-                    if os.path.isfile(os.path.join(line_dir, n))
-                ]
-            if row.get("source_code") is True and existing_files:
-                print(f"   ⏭️ source_code=True 且已有文件，跳过 ({existing_files[0]})")
+            if hit_exists and not resume_deps_only:
+                print("   ⏭️ 本地已有命中文件，跳过")
                 skipped += 1
                 file_skipped += 1
-                # 补全本地路径字段
-                if not row.get("local_source_path"):
-                    row["local_source_path"] = os.path.join(line_dir, existing_files[0])
+                row["source_code"] = True
+                row["local_source_path"] = (
+                    migrated or hit_local or row.get("local_source_path") or ""
+                )
                 row["local_source_dir"] = line_dir
+                row["native_files"] = _local_source_relpaths(line_dir)
+                if not row.get("dep_fetch_kind"):
+                    row["dep_fetch_kind"] = _DEP_FETCH_KIND
+                row["native_fetch_done"] = True
                 continue
 
             if not repo or not file_path:
@@ -4334,30 +7078,79 @@ def ensure_node8_source_codes(sleep: float = 0.8) -> Dict[str, Any]:
                 row["source_code"] = False
                 still_false += 1
                 file_fail += 1
+                _flush_candidates()
                 continue
 
             ref = _extract_commit_sha_from_github_blob_url(file_url)
             if ref:
                 print(f"   📌 使用 commit ref: {ref[:12]}...")
-            print(f"   📥 下载: {repo}/{file_path}")
-            local = _download_repo_file_to_dir(repo, file_path, line_dir, ref=ref)
-            if local:
-                row["source_code"] = True
-                row["local_source_path"] = local
-                row["local_source_dir"] = line_dir
-                newly_true += 1
-                file_ok += 1
-                print(f"   ✅ -> {local}")
+
+            if resume_deps_only:
+                print(f"   📥 命中文件已在，续补依赖: {repo}/{file_path}")
+                local = migrated or hit_local
             else:
+                print(f"   📥 命中文件: {repo}/{file_path}")
+                local = migrated or _download_repo_file_to_dir(
+                    repo, file_path, line_dir, ref=ref
+                )
+                if sleep and not migrated:
+                    time.sleep(sleep)
+
+            if not local:
                 row["source_code"] = False
                 row["local_source_path"] = ""
                 row["local_source_dir"] = line_dir
+                row["native_files"] = []
+                row["native_fetch_done"] = False
+                row["dep_fetch_kind"] = ""
                 still_false += 1
                 file_fail += 1
-                print("   ❌ 下载失败")
+                print("   ❌ 命中文件下载失败")
+                _flush_candidates()
+                continue
 
-            if sleep:
-                time.sleep(sleep)
+            extra_ok = 0
+            fetch_ok = True
+            truncated = False
+            rounds = max(1, int(max_dep_rounds or 1))
+            for round_i in range(1, rounds + 1):
+                got, round_ok, truncated = _fetch_dependency_closure(
+                    repo,
+                    file_path,
+                    ref,
+                    line_dir,
+                    max_files=max_dep_files,
+                    max_depth=max_dep_depth,
+                    sleep=sleep,
+                )
+                extra_ok += got
+                fetch_ok = bool(fetch_ok and round_ok)
+                if got:
+                    print(f"   … 第 {round_i}/{rounds} 轮新补 {got} 个")
+                if not truncated:
+                    break
+                if got == 0:
+                    print("   ⚠️ 依赖未补完，但本轮没有新文件（不在仓库或解析不到）")
+                    break
+                if round_i < rounds:
+                    print(f"   🔁 触顶，同一候选续第 {round_i + 1} 轮")
+            native_rels = _local_source_relpaths(line_dir)
+            row["source_code"] = True
+            row["local_source_path"] = local
+            row["local_source_dir"] = line_dir
+            row["native_files"] = native_rels
+            row["dep_fetch_kind"] = _DEP_FETCH_KIND
+            row["native_fetch_done"] = True
+            newly_true += 1
+            file_ok += 1
+            file_native += extra_ok
+            native_downloaded += extra_ok
+            print(
+                f"   ✅ 命中 -> {local}  | 本轮新补 {extra_ok} 个"
+                f"（目录内共 {len(native_rels)} 个）"
+                + ("" if fetch_ok and not truncated else "  | 邻近依赖未补完，已记下命中文件")
+            )
+            _flush_candidates()
 
         with open(cand_file, "w", encoding="utf-8") as f:
             for row in rows:
@@ -4372,20 +7165,23 @@ def ensure_node8_source_codes(sleep: float = 0.8) -> Dict[str, Any]:
                 "skipped": file_skipped,
                 "downloaded": file_ok,
                 "failed": file_fail,
+                "native_downloaded": file_native,
             }
         )
 
     print(f"\n{'='*60}")
     print(f"📊 CandidateCode_Node 源码下载汇总:")
     print(f"   总条目: {total}")
-    print(f"   跳过(已 True): {skipped}")
+    print(f"   跳过(已补全): {skipped}")
     print(f"   本轮成功: {newly_true}")
     print(f"   本轮失败: {still_false}")
+    print(f"   本轮新补依赖: {native_downloaded}")
     print(f"   目录: {NODE_8_SOURCE_DIR}/{stem}_mode*_candidates/{{行号}}/")
     for st in per_file_stats:
         print(
             f"   - {os.path.basename(st['candidates_file'])}: "
-            f"ok={st['downloaded']} skip={st['skipped']} fail={st['failed']}"
+            f"ok={st['downloaded']} skip={st['skipped']} fail={st['failed']} "
+            f"deps={st['native_downloaded']}"
         )
 
     return {
@@ -4394,7 +7190,10 @@ def ensure_node8_source_codes(sleep: float = 0.8) -> Dict[str, Any]:
         "skipped": skipped,
         "newly_true": newly_true,
         "still_false": still_false,
+        "native_downloaded": native_downloaded,
         "source_code_dir": NODE_8_SOURCE_DIR,
+        "candidates_stem": stem,
+        "search_scope": scope,
         "per_file_stats": per_file_stats,
     }
 
@@ -4420,6 +7219,10 @@ def _resolve_node8_local_source_file(
 
     file_path = (row.get("file_path") or "").strip().lstrip("./")
     basename = os.path.basename(file_path) if file_path else ""
+    if file_path:
+        nested = os.path.join(line_dir, *file_path.replace("\\", "/").split("/"))
+        if os.path.isfile(nested):
+            return nested
     if basename:
         direct = os.path.join(line_dir, basename)
         if os.path.isfile(direct):
@@ -4429,11 +7232,14 @@ def _resolve_node8_local_source_file(
             if os.path.isfile(alt):
                 return alt
 
-    files = sorted(
-        os.path.join(line_dir, name)
-        for name in os.listdir(line_dir)
-        if os.path.isfile(os.path.join(line_dir, name)) and not name.startswith(".")
-    )
+    walked: list[str] = []
+    for root, dirs, names in os.walk(line_dir):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in names:
+            if name.startswith("."):
+                continue
+            walked.append(os.path.join(root, name))
+    files = sorted(walked)
     if not files:
         return ""
     if basename:
@@ -4443,9 +7249,11 @@ def _resolve_node8_local_source_file(
                 return path
     return files[0]
 
-def _load_node7_candidates_with_local_alignment() -> list[CodeCandidate]:
+def _load_node7_candidates_with_local_alignment(
+    stem: str | None = None,
+) -> list[CodeCandidate]:
     """按 mode jsonl ↔ node_8_source_code/{stem}/{行号}/ 对齐加载候选。"""
-    candidates_files = _list_node7_mode_candidate_files()
+    candidates_files = _list_node7_mode_candidate_files(stem)
     if not candidates_files and os.path.exists(NODE_9_PATHS["candidates"]):
         candidates_files = [NODE_9_PATHS["candidates"]]
 
@@ -4497,9 +7305,26 @@ def _load_node7_candidates_with_local_alignment() -> list[CodeCandidate]:
     return loaded
 
 def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dict[str, Any]:
+    kwargs = dict(kwargs)
+    search_scope = kwargs.pop("search_scope", None)
+    if search_scope is not None:
+        scope, stem = _activate_search_scope(search_scope)
+    else:
+        saved = _load_node7_search_scope()
+        scope = _normalize_node7_search_scope(saved.get("search_scope"))
+        stem = _node7_candidates_stem()
+    paths = _node9_output_paths(stem)
+    extract_prefix = _node11_extract_prefix(stem)
+    source_label = "Node 11 函数切片"
+
     print(f"\n{'='*60}")
-    print(f"🚀 启动 Verify_Node | 代码验证确认（本地源码）")
+    print(f"🚀 启动 Verify_Node | 按{source_label}验证（不读整文件）")
     print(f"{'='*60}")
+    print(f"📋 搜索范围: {_search_scope_label(scope)}")
+    print(f"📋 候选前缀: {stem}_modeN_candidates.jsonl")
+    print(f"📋 切片: {extract_prefix}_mode*_extract.jsonl")
+    print(f"📋 验证结果: {os.path.basename(paths['verified'])}")
+    print(f"📋 验证报告: {os.path.basename(paths['report'])}")
 
     try:
         config = Node9Config.from_params(
@@ -4515,24 +7340,42 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
 
         print(f"📋 已加载规则: {rules_path}（共 {len(patterns)} 条）")
         print(f"🤖 LLM 模型: {config.model}")
-        print(f"📂 本地源码根目录: {NODE_8_SOURCE_DIR}")
+        print(f"📌 输入: {source_label}；无切片不调大模型")
         print("📌 判定策略: 每条候选仅注入其对应的单条 Node6 规则")
+        topic = str(kwargs.get("topic") or get_default("topic") or "")
+        verify_fields = _topic_prompt_fields(topic, language)
 
-        candidates = _load_node7_candidates_with_local_alignment()
+        candidates = _load_node7_candidates_with_local_alignment(stem)
         if not candidates:
-            stem = _node7_candidates_stem()
             print(f"❌ 未找到任何 Node7 候选（{stem}_mode*_candidates.jsonl）")
             return {"success": False, "error": "未找到 Node7 候选文件"}
 
         if max_candidates > 0:
             candidates = candidates[:max_candidates]
 
+        _require_node11_extract_files(candidates, extract_prefix)
+        extract_index = _load_node11_extract_index(extract_prefix)
         print(f"🔍 待验证候选数: {len(candidates)}")
+        print(f"📎 已加载 Node 11 切片记录: {len(extract_index)}")
 
-        # 本轮覆盖写回，避免与历史结果混杂
-        open(NODE_9_PATHS["verified"], "w", encoding="utf-8").close()
+        resume = bool(config.resume)
+        existing_index: dict[tuple[str, int], VerifiedFinding] = {}
+        retry_types = {"LLM_ERROR", "PARSE_ERROR"}
+        if resume:
+            existing_index = _load_node9_verified_index(paths["verified"])
+            if existing_index:
+                print(
+                    f"💾 已有验证结果 {len(existing_index)} 条，"
+                    "不清空 jsonl，已完成的跳过、从未完成处接着跑"
+                )
+        else:
+            open(paths["verified"], "w", encoding="utf-8").close()
+            print(f"⚠️ node_9.resume=false，已清空 {os.path.basename(paths['verified'])}，从头验证")
 
         verified_findings: list[VerifiedFinding] = []
+        new_this_run: list[VerifiedFinding] = []
+        llm_calls = 0
+        resumed_announced = False
         for i, candidate in enumerate(candidates, 1):
             single_rule = _resolve_single_rule_for_candidate(candidate, patterns)
             rule_name = str(
@@ -4545,6 +7388,20 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
                 or _pattern_index_from_candidates_stem(candidate.candidates_stem)
                 or 0
             )
+            resume_key = _node9_resume_key(
+                candidate.candidates_stem, candidate.line_no
+            )
+            prior = existing_index.get(resume_key)
+            if prior is not None and prior.misuse_type not in retry_types:
+                verified_findings.append(prior)
+                continue
+
+            if existing_index and not resumed_announced:
+                print(
+                    f"📌 续跑: 已跳过 {i - 1} 条，从第 {i}/{len(candidates)} 个开始"
+                )
+                resumed_announced = True
+
             print(f"\n{'='*60}")
             print(f"第 {i}/{len(candidates)} 个候选")
             print(
@@ -4553,69 +7410,44 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
             )
             print(f"  📐 对应规则: [{rule_index}] {rule_name}")
 
-            local_path = candidate.local_source_path
-            full_content = ""
-            if local_path and os.path.isfile(local_path):
-                try:
-                    with open(local_path, "r", encoding="utf-8", errors="replace") as sf:
-                        full_content = sf.read()
-                    print(f"  📂 本地源码: {local_path}")
-                except Exception as exc:
-                    print(f"  ⚠️ 读取本地文件失败: {exc}")
-            else:
-                expected = os.path.join(
-                    NODE_8_SOURCE_DIR,
-                    candidate.candidates_stem,
-                    str(candidate.line_no),
-                )
-                print(f"  ❌ 未找到本地源码（期望目录: {expected}/）")
+            rec = extract_index.get((rule_index, candidate.line_no))
+            extract_status = str((rec or {}).get("extract_status") or "")
+            hints = list((rec or {}).get("hit_hints") or [])
+            entries = [
+                str(h.get("entry") or "")
+                for h in hints
+                if str(h.get("entry") or "").strip()
+            ]
 
-            if not full_content:
-                finding = VerifiedFinding(
-                    repository=candidate.repository,
-                    repository_stars=candidate.repository_stars,
-                    repository_forks=candidate.repository_forks,
-                    file_path=candidate.file_path,
-                    file_url=candidate.file_url,
+            if rec is None or not hints:
+                status = extract_status or ("missing" if rec is None else "empty")
+                print(f"  ⏭️ 跳过（无切片）extract_status={status}")
+                finding = _make_verified_finding(
+                    candidate,
+                    rule_name=rule_name,
+                    rule_index=rule_index,
                     is_misuse=False,
-                    misuse_type="LOCAL_SOURCE_MISSING",
+                    misuse_type="SKIPPED_NO_SLICE",
                     confidence=0.0,
-                    root_cause="未找到 Node8 下载的本地源码文件",
-                    evidence=[],
-                    suggestion="请先运行 CandidateCode_Node 下载源码",
-                    query=candidate.query,
-                    candidates_file=candidate.candidates_file,
-                    candidates_stem=candidate.candidates_stem,
-                    line_no=candidate.line_no,
-                    local_source_path=local_path or "",
-                    pattern_index=rule_index,
-                    expected_misuse_pattern=rule_name,
+                    root_cause=(
+                        "无可用切片，不调用大模型"
+                        f"（extract_status={status}）"
+                    ),
+                    suggestion="无需验证；字符串/注释命中或未抽到可打函数",
+                    extract_status=status,
                 )
                 verified_findings.append(finding)
-                _append_jsonl(NODE_9_PATHS["verified"], asdict(finding))
-                if i < len(candidates):
-                    time.sleep(config.sleep)
+                new_this_run.append(finding)
+                _append_jsonl(paths["verified"], asdict(finding))
                 continue
 
-            print(f"  📄 文件共 {len(full_content.splitlines())} 行")
-            print(f"  🤖 正在调用 LLM 分析...")
-
-            code_with_lines = "\n".join(
-                f"{idx + 1}: {line}" for idx, line in enumerate(full_content.splitlines())
+            code_for_llm = _format_slice_pack(hints, config.max_code_chars)
+            print(
+                f"  📎 送入切片 {len(hints)} 段 / {len(code_for_llm)} 字符"
+                f"（entries: {', '.join(entries[:6])}{'…' if len(entries) > 6 else ''}）"
             )
-            # max_code_chars <= 0：不截断，送完整源码；>0：仅截取前 N 字符
-            if config.max_code_chars and config.max_code_chars > 0:
-                code_for_llm = code_with_lines[: config.max_code_chars]
-                if len(code_with_lines) > config.max_code_chars:
-                    print(
-                        f"  ⚠️ 源码已截断: {len(code_with_lines)} -> "
-                        f"{config.max_code_chars} 字符（max_code_chars）"
-                    )
-            else:
-                code_for_llm = code_with_lines
-                print(f"  📎 送入完整源码: {len(code_for_llm)} 字符（未截断）")
+            print("  🤖 正在调用 LLM 分析...")
 
-            # 仅注入本候选对应的单条规则
             rules_summary = json.dumps(single_rule, ensure_ascii=False, indent=2)
             pattern_description = (
                 candidate.pattern_description
@@ -4637,70 +7469,29 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
             )
 
             base_prompt = _load_prompt("node_9_verify_prompt.txt")
-            if not base_prompt:
-                prompt = f"""你是一位资深的代码安全审计专家，精通{language}语言。
-
-## 分析任务
-本候选来自模式搜索：{rule_name}（pattern_index={rule_index}）。
-请判断该文件是否构成【下面这一条】缺陷规则所描述的误用。不要用其他未给出的模式凑数。
-
-## 本候选对应的缺陷规则（仅此一条）
-{rules_summary}
-
-## 候选检索上下文
-- Pattern: {rule_name}
-- Description: {pattern_description}
-- Key APIs: {key_apis_text}
-- Vulnerable methods / 入口: {vulnerable_methods_text}
-- Detection strategy: {detection_strategy}
-- Search Query: {candidate.query}
-
-## 代码文件信息
-- Repository: {candidate.repository}
-- File: {candidate.file_path}
-- URL: {candidate.file_url}
-
-## 代码内容
-```
-{code_for_llm}
-```
-
-## 判断标准
-请严格依据上述【这一条】缺陷规则进行判断：
-1. 检查代码是否匹配该模式的 target_frameworks_or_classes
-2. 检查代码是否包含该模式的 vulnerable_methods（场景/入口）调用
-3. 检查代码是否涉及该模式的 key_apis
-4. 根据 detection_strategy 描述的检测逻辑进行分析
-5. 若不满足本模式，输出 is_misuse=false 且 misuse_type=NOT_MISUSE（不要改判成其他模式）
-
-## 输出要求
-请严格按照以下 JSON 格式输出分析结果：
-```json
-{{
-    "is_misuse": true/false,
-    "misuse_type": "{rule_name} 或 NOT_MISUSE",
-    "confidence": 0.0-1.0,
-    "root_cause": "详细的中文根因分析",
-    "evidence": ["第 X 行: 关键代码片段1", "第 Y 行: 关键代码片段2"],
-    "suggestion": "中文修复建议"
-}}
-```
-"""
+            prompt_kwargs = dict(
+                rules=rules_summary,
+                repository=candidate.repository,
+                file_path=candidate.file_path,
+                file_url=candidate.file_url,
+                query=candidate.query,
+                code=code_for_llm,
+                language=language,
+                misuse_pattern_name=rule_name,
+                pattern_index=rule_index,
+                pattern_description=pattern_description,
+                key_apis=key_apis_text,
+                vulnerable_methods=vulnerable_methods_text,
+                detection_strategy=detection_strategy,
+                slice_count=len(hints),
+                **verify_fields,
+            )
+            if base_prompt:
+                prompt = _format_prompt(base_prompt, **prompt_kwargs)
             else:
-                prompt = base_prompt.format(
-                    rules=rules_summary,
-                    repository=candidate.repository,
-                    file_path=candidate.file_path,
-                    file_url=candidate.file_url,
-                    query=candidate.query,
-                    code=code_for_llm,
-                    language=language,
-                    misuse_pattern_name=rule_name,
-                    pattern_index=rule_index,
-                    pattern_description=pattern_description,
-                    key_apis=key_apis_text,
-                    vulnerable_methods=vulnerable_methods_text,
-                    detection_strategy=detection_strategy,
+                prompt = (
+                    f"请根据下面 {len(hints)} 段切片判断是否构成 {rule_name}。\n"
+                    f"{rules_summary}\n\n{code_for_llm}"
                 )
 
             try:
@@ -4715,11 +7506,11 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
                     ],
                     temperature=0.1,
                 )
-
+                llm_calls += 1
                 content = response.choices[0].message.content.strip()
                 result = _parse_json_from_llm(content, dict)
                 if not result:
-                    result = {
+                    judged = {
                         "is_misuse": False,
                         "misuse_type": "PARSE_ERROR",
                         "confidence": 0.0,
@@ -4727,53 +7518,48 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
                         "evidence": [],
                         "suggestion": "跳过此候选",
                     }
-
-                finding = VerifiedFinding(
-                    repository=candidate.repository,
-                    repository_stars=candidate.repository_stars,
-                    repository_forks=candidate.repository_forks,
-                    file_path=candidate.file_path,
-                    file_url=candidate.file_url,
-                    is_misuse=bool(result.get("is_misuse", False)),
-                    misuse_type=result.get("misuse_type", "UNKNOWN"),
-                    confidence=float(result.get("confidence", 0.0) or 0.0),
-                    root_cause=result.get("root_cause", ""),
-                    evidence=result.get("evidence", []) or [],
-                    suggestion=result.get("suggestion", ""),
-                    query=candidate.query,
-                    candidates_file=candidate.candidates_file,
-                    candidates_stem=candidate.candidates_stem,
-                    line_no=candidate.line_no,
-                    local_source_path=local_path,
-                    pattern_index=rule_index,
-                    expected_misuse_pattern=rule_name,
+                else:
+                    judged = {
+                        "is_misuse": bool(result.get("is_misuse", False)),
+                        "misuse_type": str(result.get("misuse_type") or "UNKNOWN"),
+                        "confidence": float(result.get("confidence", 0.0) or 0.0),
+                        "root_cause": str(result.get("root_cause") or ""),
+                        "evidence": result.get("evidence") or [],
+                        "suggestion": str(result.get("suggestion") or ""),
+                    }
+                finding = _make_verified_finding(
+                    candidate,
+                    rule_name=rule_name,
+                    rule_index=rule_index,
+                    is_misuse=bool(judged["is_misuse"]),
+                    misuse_type=str(judged["misuse_type"] or "UNKNOWN"),
+                    confidence=float(judged.get("confidence", 0.0) or 0.0),
+                    root_cause=str(judged.get("root_cause") or ""),
+                    evidence=judged.get("evidence") or [],
+                    suggestion=str(judged.get("suggestion") or ""),
+                    slice_count=len(hints),
+                    slice_entries=entries,
+                    extract_status=extract_status,
                 )
-
             except Exception as exc:
                 print(f"  ⚠️ LLM 分析失败: {exc}")
-                finding = VerifiedFinding(
-                    repository=candidate.repository,
-                    repository_stars=candidate.repository_stars,
-                    repository_forks=candidate.repository_forks,
-                    file_path=candidate.file_path,
-                    file_url=candidate.file_url,
+                finding = _make_verified_finding(
+                    candidate,
+                    rule_name=rule_name,
+                    rule_index=rule_index,
                     is_misuse=False,
                     misuse_type="LLM_ERROR",
                     confidence=0.0,
-                    root_cause=f"LLM 调用失败: {str(exc)}",
-                    evidence=[],
+                    root_cause=f"LLM 调用失败: {exc}",
                     suggestion="跳过此候选",
-                    query=candidate.query,
-                    candidates_file=candidate.candidates_file,
-                    candidates_stem=candidate.candidates_stem,
-                    line_no=candidate.line_no,
-                    local_source_path=local_path,
-                    pattern_index=rule_index,
-                    expected_misuse_pattern=rule_name,
+                    slice_count=len(hints),
+                    slice_entries=entries,
+                    extract_status=extract_status,
                 )
 
             verified_findings.append(finding)
-            _append_jsonl(NODE_9_PATHS["verified"], asdict(finding))
+            new_this_run.append(finding)
+            _append_jsonl(paths["verified"], asdict(finding))
 
             if finding.is_misuse:
                 print(
@@ -4786,31 +7572,66 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
             if i < len(candidates):
                 time.sleep(config.sleep)
 
+        if existing_index and not resumed_announced:
+            print("📌 全部候选已有结果，跳过 LLM，只刷新报告")
+
+        total = len(verified_findings)
+        misuse_count = sum(1 for f in verified_findings if f.is_misuse)
+        skipped = [
+            f for f in verified_findings if f.misuse_type in _NODE9_SKIP_TYPES
+        ]
+        judged_rows = [
+            f for f in verified_findings if f.misuse_type not in _NODE9_SKIP_TYPES
+        ]
+        not_misuse = [f for f in judged_rows if not f.is_misuse]
+        new_keys = {_node9_finding_key(f) for f in new_this_run}
+        new_misuse = [f for f in new_this_run if f.is_misuse]
+        new_not_misuse = [
+            f
+            for f in new_this_run
+            if (not f.is_misuse) and f.misuse_type not in _NODE9_SKIP_TYPES
+        ]
+        new_skipped = [
+            f for f in new_this_run if f.misuse_type in _NODE9_SKIP_TYPES
+        ]
+
         lines = [
             "# Verify_Node 验证报告",
             "",
             f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
             "",
-            f"源码来源: 本地 `{NODE_8_SOURCE_DIR}`（与 `{_node7_candidates_stem()}_mode*_candidates.jsonl` 按行号对齐）",
+            "输入: "
+            + source_label
+            + "（`"
+            + extract_prefix
+            + "_mode*_extract.jsonl`），不读整份源文件",
             f"LLM 模型: `{config.model}`",
             "",
             "## 验证结果统计",
             "",
+            f"- 验证候选总数: {total}",
+            f"- 实际调用 LLM: {llm_calls}",
+            f"- 本次新增: {len(new_this_run)}",
+            f"- 未调用 LLM: {len(skipped)}",
+            f"- 确认误用: {misuse_count}",
+            f"- 排除误报: {len(not_misuse)}",
+            "",
+            "## 本次新增",
+            "",
         ]
-
-        total = len(verified_findings)
-        misuse_count = sum(1 for f in verified_findings if f.is_misuse)
-        non_misuse_count = total - misuse_count
-        missing_count = sum(
-            1 for f in verified_findings if f.misuse_type == "LOCAL_SOURCE_MISSING"
-        )
-
-        lines.append(f"- 验证候选总数: {total}")
-        lines.append(f"- 确认误用: {misuse_count}")
-        lines.append(f"- 排除误报: {non_misuse_count}")
-        if missing_count:
-            lines.append(f"- 本地源码缺失: {missing_count}")
-        lines.append("")
+        if not new_this_run:
+            lines.append("本次无新增，只刷新报告。")
+            lines.append("")
+        else:
+            lines.append(
+                f"本次新验证 {len(new_this_run)} 条"
+                f"（确认误用 {len(new_misuse)}，排除误报 {len(new_not_misuse)}，"
+                f"未调用 LLM {len(new_skipped)}）。"
+            )
+            lines.append("")
+            for finding in new_this_run:
+                lines.append(_node9_new_index_line(finding))
+            lines.append("")
 
         if misuse_count > 0:
             lines.append("## 确认的误用案例")
@@ -4818,12 +7639,19 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
             for idx, finding in enumerate(
                 [f for f in verified_findings if f.is_misuse], 1
             ):
-                lines.append(f"### {idx}. {finding.repository}")
+                is_new = _node9_finding_key(finding) in new_keys
+                lines.append(_node9_heading(idx, finding, is_new))
                 lines.append("")
                 lines.append(
                     f"- **对齐**: `{finding.candidates_stem}` 第 {finding.line_no} 行"
                 )
-                lines.append(f"- **本地源码**: `{finding.local_source_path}`")
+                if finding.verified_at:
+                    lines.append(f"- **验证时间**: {finding.verified_at}")
+                lines.append(f"- **切片数**: {finding.slice_count}")
+                if finding.slice_entries:
+                    lines.append(
+                        f"- **入口**: {', '.join(finding.slice_entries[:12])}"
+                    )
                 lines.append(f"- **文件**: [{finding.file_path}]({finding.file_url})")
                 lines.append(f"- **Query**: `{finding.query}`")
                 lines.append(f"- **Stars**: {finding.repository_stars}")
@@ -4839,35 +7667,60 @@ def run_node_9(max_candidates: int = 5, language: str = "Java", **kwargs) -> Dic
                 lines.append(f"**修复建议**: {finding.suggestion}")
                 lines.append("")
 
-        if non_misuse_count > 0:
+        if not_misuse:
             lines.append("## 排除的误报 / 未确认")
             lines.append("")
-            for finding in [f for f in verified_findings if not f.is_misuse]:
+            for finding in not_misuse:
+                extra = ""
+                if finding.slice_count:
+                    extra = f" slices={finding.slice_count}"
+                ts = f" ({finding.verified_at})" if finding.verified_at else ""
+                mark = " 本次新增" if _node9_finding_key(finding) in new_keys else ""
                 lines.append(
                     f"- **[{finding.candidates_stem}#{finding.line_no}] "
-                    f"{finding.repository}/{finding.file_path}**: "
-                    f"{finding.misuse_type} - {finding.root_cause}"
+                    f"{finding.repository}/{finding.file_path}**{ts}{mark}: "
+                    f"{finding.misuse_type}{extra} - {finding.root_cause}"
                 )
                 lines.append("")
 
-        with open(NODE_9_PATHS["report"], "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-        print(f"\n📝 Verify_Node 报告已写入 -> {NODE_9_PATHS['report']}")
-        print(f"💾 验证结果已写入 -> {NODE_9_PATHS['verified']}")
+        if skipped:
+            lines.append("## 未调用 LLM")
+            lines.append("")
+            for finding in skipped:
+                ts = f" ({finding.verified_at})" if finding.verified_at else ""
+                mark = " 本次新增" if _node9_finding_key(finding) in new_keys else ""
+                lines.append(
+                    f"- **[{finding.candidates_stem}#{finding.line_no}] "
+                    f"{finding.repository}/{finding.file_path}**{ts}{mark}: "
+                    f"{finding.extract_status or finding.misuse_type} - {finding.root_cause}"
+                )
+                lines.append("")
 
-        print(f"\n✨ Verify_Node 执行完毕！确认误用: {misuse_count} / {len(verified_findings)}")
+        with open(paths["report"], "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        print(f"\n📝 Verify_Node 报告已写入 -> {paths['report']}")
+        print(f"💾 验证结果已写入 -> {paths['verified']}")
+        print(
+            f"\n✨ Verify_Node 执行完毕！确认误用: {misuse_count} / {total}"
+            f"（LLM {llm_calls} 次，跳过 {len(skipped)}，本次新增 {len(new_this_run)}）"
+        )
 
         return {
             "success": True,
-            "verified_count": len(verified_findings),
+            "verified_count": total,
             "misuse_count": misuse_count,
-            "verified_file": NODE_9_PATHS["verified"],
-            "report_file": NODE_9_PATHS["report"],
+            "skipped_count": len(skipped),
+            "llm_calls": llm_calls,
+            "verified_file": paths["verified"],
+            "report_file": paths["report"],
+            "search_scope": scope,
+            "candidates_stem": stem,
         }
 
     except Exception as e:
         print(f"\n❌ Verify_Node 运行失败: {e}")
         return {"success": False, "error": str(e)}
+
 
 def _merge_windows(indexes: list[int], total: int, context: int) -> list[Tuple[int, int]]:
     windows = sorted((max(0, i - context), min(total, i + context + 1)) for i in indexes)
@@ -5248,6 +8101,413 @@ def _strip_markdown_fence(raw: str) -> str:
     return text.strip()
 
 
+
+def _topic_repo_name_skipped(full_name: str) -> bool:
+    repo_name = str(full_name or "").split("/")[-1].lower()
+    tokens = [token for token in re.split(r"[^a-z0-9]+", repo_name) if token]
+    return any(token in _TOPIC_NAME_SKIP for token in tokens)
+
+
+def _topic_repo_content_skipped(full_name: str, topics: List[str]) -> bool:
+    if _topic_repo_name_skipped(full_name):
+        return True
+    return any(str(tag or "").strip().lower() in _TOPIC_CONTENT_SKIP for tag in topics)
+
+
+def _topic_seed_names() -> List[str]:
+    if not os.path.isfile(TOPIC_SEED_FILE):
+        return []
+    names: List[str] = []
+    seen: set[str] = set()
+    with open(TOPIC_SEED_FILE, "r", encoding="utf-8") as handle:
+        for line in handle:
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            parsed = _parse_github_issue_url(text)
+            name = str(parsed.get("repository") or "")
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+def _topic_seed_hash(names: List[str]) -> str:
+    raw = "\n".join(sorted(names)).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _load_topic_repo_rows() -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if not os.path.isfile(TOPIC_REPOS_FILE):
+        return rows
+    with open(TOPIC_REPOS_FILE, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict) and row.get("full_name"):
+                rows.append(row)
+    return rows
+
+
+def _topic_repo_cache_matches(
+    rows: List[Dict[str, Any]],
+    topic: str,
+    language: str,
+    seed_hash: str,
+) -> bool:
+    if not rows:
+        return False
+    return all(
+        row.get("topic") == topic
+        and row.get("search_language") == language
+        and row.get("seed_hash") == seed_hash
+        and row.get("filter_version") == _TOPIC_REPO_FILTER
+        for row in rows
+    )
+
+
+def _topic_repo_language_ok(repo_language: str, wanted: str) -> bool:
+    return str(repo_language or "").strip().lower() == str(wanted or "").strip().lower()
+
+
+def _topic_repo_row(
+    repo: Any,
+    source: str,
+    topic: str,
+    language: str,
+    seed_hash: str,
+    topics: List[str],
+) -> Dict[str, Any]:
+    return {
+        "full_name": repo.full_name,
+        "url": repo.html_url,
+        "description": (repo.description or "").strip(),
+        "stars": int(repo.stargazers_count or 0),
+        "language": repo.language or "",
+        "topics": topics,
+        "source": source,
+        "topic": topic,
+        "search_language": language,
+        "seed_hash": seed_hash,
+        "filter_version": _TOPIC_REPO_FILTER,
+    }
+
+
+def _topic_repo_topics(repo: Any) -> List[str]:
+    try:
+        raw = repo.get_topics() or []
+    except Exception:
+        return []
+    topics: List[str] = []
+    for item in raw:
+        text = str(item or "").strip().lower()
+        if text and text not in topics:
+            topics.append(text)
+    return topics
+
+
+def _candidate_topic_tags(rows: List[Dict[str, Any]], min_repos: int) -> List[Tuple[str, int]]:
+    """种子上重复出现、且不是语言名或教程类的标签。"""
+    counts: Dict[str, int] = {}
+    for row in rows:
+        if row.get("source") != "seed":
+            continue
+        seen: set[str] = set()
+        for tag in row.get("topics") or []:
+            text = str(tag or "").strip().lower()
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", text or ""):
+                continue
+            if text in _TOPIC_TAG_SKIP or text in _TOPIC_CONTENT_SKIP or text in seen:
+                continue
+            seen.add(text)
+            counts[text] = counts.get(text, 0) + 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [(tag, count) for tag, count in ranked if count >= min_repos]
+
+
+def _rank_expansion_tags(
+    measured: List[Tuple[str, int, int]],
+    limit: int,
+    broad_cap: int,
+) -> Tuple[List[str], bool]:
+    """按种子次数和 GitHub 仓库数选标签。返回 (标签, 是否要求同时命中 2 个)。"""
+    narrow: List[Tuple[int, int, str]] = []
+    broad: List[Tuple[int, str]] = []
+    for tag, seed_count, total in measured:
+        if total >= broad_cap:
+            broad.append((seed_count, tag))
+        elif total > seed_count:
+            narrow.append((seed_count, total, tag))
+    if narrow:
+        narrow.sort(key=lambda item: (-item[0], item[1], item[2]))
+        return [tag for _, _, tag in narrow[:limit]], False
+    broad.sort(key=lambda item: (-item[0], item[1]))
+    chosen = [tag for _, tag in broad[:limit]]
+    return chosen, bool(chosen)
+
+
+def _topic_tags_match(topics: List[str], tags: List[str], require_two: bool) -> bool:
+    hits = sum(1 for tag in tags if tag in topics)
+    return hits >= (2 if require_two else 1)
+
+
+def _iter_readme_repos(text: str) -> List[str]:
+    names: List[str] = []
+    seen: set[str] = set()
+    skip_owners = {"topics", "features", "collections", "sponsors", "orgs", "settings", "apps"}
+    for owner, repo in re.findall(
+        r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+        text or "",
+        flags=re.IGNORECASE,
+    ):
+        repo = repo.removesuffix(".git")
+        if owner.lower() in skip_owners:
+            continue
+        name = f"{owner}/{repo}"
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        names.append(name)
+    return names
+
+
+def run_node_10(
+    topic: str | None = None,
+    language: str | None = None,
+    **kwargs,
+) -> Dict[str, Any]:
+    """按种子 issue 的仓库和它们的 topic 标签收集仓库。不让模型报仓库名。"""
+    print(f"\n{'='*60}")
+    print("🚀 启动 Repo_Node | 按种子仓库和 topic 标签收集")
+    print(f"{'='*60}")
+
+    cfg = get_node_config("node_10") or {}
+    if not topic:
+        topic = str(get_default("topic", "") or "")
+    if not language:
+        language = str(get_default("language", "Python") or "Python")
+    max_repos = int(kwargs.get("max_repos", cfg.get("max_repos", 40)))
+    min_stars = int(kwargs.get("min_stars", cfg.get("min_stars", 100)))
+    min_topic_repos = int(kwargs.get("min_topic_repos", cfg.get("min_topic_repos", 2)))
+    max_topics = int(kwargs.get("max_topics", cfg.get("max_topics", 3)))
+    per_query = int(kwargs.get("per_query", cfg.get("per_query", 30)))
+    max_awesome_lists = int(kwargs.get("max_awesome_lists", cfg.get("max_awesome_lists", 3)))
+    broad_cap = int(kwargs.get("broad_topic_cap", cfg.get("broad_topic_cap", 1000)))
+    sleep = float(kwargs.get("sleep", cfg.get("sleep", 2.0)))
+    print(f"📋 topic: {topic}")
+    print(f"📋 language: {language}")
+    print(f"⚙️ 目标 {max_repos} 个，扩展结果至少 {min_stars} 星")
+
+    seed_names = _topic_seed_names()
+    if not seed_names:
+        print(f"❌ 没有种子。请把 issue 链接写入 {TOPIC_SEED_FILE}")
+        return {
+            "success": False,
+            "skipped": False,
+            "count": 0,
+            "added": 0,
+            "repos_file": TOPIC_REPOS_FILE,
+            "repos": [],
+            "error": "没有种子 issue",
+        }
+    seed_hash = _topic_seed_hash(seed_names)
+    print(f"📌 种子仓库 {len(seed_names)} 个")
+
+    rows = _load_topic_repo_rows()
+    if not _topic_repo_cache_matches(rows, topic, language, seed_hash):
+        if rows:
+            print("ℹ️ 课题、语言、种子或筛选规则变了，重新收集")
+        rows = []
+        open(TOPIC_REPOS_FILE, "w", encoding="utf-8").close()
+    if len(rows) >= max_repos:
+        print(f"✅ 已有 {len(rows)} 个仓库，跳过收集")
+        print(f"💾 复用 -> {TOPIC_REPOS_FILE}")
+        for row in rows:
+            print(f"   - {row.get('full_name')}  ⭐{row.get('stars')}  ({row.get('source')})")
+        return {
+            "success": True,
+            "skipped": True,
+            "count": len(rows),
+            "added": 0,
+            "repos_file": TOPIC_REPOS_FILE,
+            "repos": [row.get("full_name") for row in rows],
+        }
+
+    known = {str(row.get("full_name") or "") for row in rows}
+    github_client = _get_github_client()
+    added = 0
+
+    def _keep(row: Dict[str, Any]) -> None:
+        nonlocal added
+        rows.append(row)
+        known.add(row["full_name"])
+        added += 1
+        with open(TOPIC_REPOS_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"   ✅ {row['full_name']}  ⭐{row['stars']}  ({row['source']})")
+
+    def _fetch(full_name: str) -> Any | None:
+        try:
+            repo = github_client.get_repo(full_name)
+            time.sleep(sleep)
+            return repo
+        except GithubException as exc:
+            print(f"   ⚠️ 跳过 {full_name}: {getattr(exc, 'status', exc)}")
+            time.sleep(sleep)
+            return None
+
+    for full_name in seed_names:
+        if len(rows) >= max_repos:
+            break
+        if full_name in known:
+            continue
+        repo = _fetch(full_name)
+        if repo is None:
+            continue
+        if repo.fork or repo.archived:
+            print(f"   ❌ {full_name}（fork 或已归档）")
+            continue
+        if not _topic_repo_language_ok(repo.language or "", language):
+            print(f"   ❌ {full_name}（语言 {repo.language or '未知'}）")
+            continue
+        topics = _topic_repo_topics(repo)
+        time.sleep(sleep)
+        _keep(_topic_repo_row(repo, "seed", topic, language, seed_hash, topics))
+
+    candidates = _candidate_topic_tags(rows, min_topic_repos)
+    measured: List[Tuple[str, int, int]] = []
+    for tag, seed_count in candidates:
+        query = f"topic:{tag} language:{language} stars:>={min_stars}"
+        print(f"🏷️ 看标签 {tag}（{seed_count} 个种子）")
+        try:
+            found = github_client.search_repositories(query)
+            time.sleep(sleep)
+            total = int(found.totalCount)
+        except Exception as exc:
+            print(f"   ⚠️ 查不到数量: {exc}")
+            time.sleep(sleep)
+            continue
+        print(f"   GitHub {total} 个")
+        measured.append((tag, seed_count, total))
+    tags, require_two = _rank_expansion_tags(measured, max_topics, broad_cap)
+    if not tags:
+        print("🏷️ 没有能用的 topic 标签，跳过标签扩展")
+    elif require_two:
+        print("🏷️ 标签都太宽，改用: " + ", ".join(tags))
+        print("   一个仓库要同时带上其中 2 个才收")
+    else:
+        print("🏷️ 用来扩展的标签: " + ", ".join(tags))
+
+    for tag in tags:
+        if len(rows) >= max_repos:
+            break
+        query = f"topic:{tag} language:{language} stars:>={min_stars}"
+        print(f"\n🔍 {query}")
+        try:
+            results = github_client.search_repositories(query=query, sort="stars", order="desc")
+            time.sleep(sleep)
+            try:
+                print(f"   GitHub 返回 {results.totalCount} 个")
+            except Exception as exc:
+                print(f"   ⚠️ 读结果数失败: {exc}")
+            examined = 0
+            for repo in results:
+                if len(rows) >= max_repos or examined >= per_query:
+                    break
+                examined += 1
+                full_name = repo.full_name
+                if full_name in known or repo.fork or repo.archived:
+                    continue
+                if _topic_repo_name_skipped(full_name):
+                    continue
+                if not _topic_repo_language_ok(repo.language or "", language):
+                    continue
+                if int(repo.stargazers_count or 0) < min_stars:
+                    continue
+                topics = _topic_repo_topics(repo)
+                time.sleep(sleep)
+                if _topic_repo_content_skipped(full_name, topics):
+                    print(f"   ❌ {full_name}（教程、书或示例）")
+                    continue
+                if require_two and not _topic_tags_match(topics, tags, True):
+                    continue
+                _keep(_topic_repo_row(repo, f"topic:{tag}", topic, language, seed_hash, topics))
+        except GithubException as exc:
+            print(f"⚠️ 标签搜索失败，继续后面的来源: {getattr(exc, 'status', exc)}")
+
+    lists_used = 0
+    seen_lists: set[str] = set()
+    awesome_lookups = 0
+    for tag in tags:
+        if len(rows) >= max_repos or lists_used >= max_awesome_lists:
+            break
+        for query in (f"awesome-{tag} in:name", f"awesome {tag} in:name"):
+            if len(rows) >= max_repos or lists_used >= max_awesome_lists:
+                break
+            print(f"\n🔍 清单 {query}")
+            try:
+                results = github_client.search_repositories(query=query, sort="stars", order="desc")
+                time.sleep(sleep)
+                examined = 0
+                for repo in results:
+                    if lists_used >= max_awesome_lists or examined >= 5:
+                        break
+                    examined += 1
+                    if "awesome" not in repo.full_name.lower() or repo.full_name in seen_lists:
+                        continue
+                    seen_lists.add(repo.full_name)
+                    lists_used += 1
+                    print(f"   📖 {repo.full_name}")
+                    try:
+                        readme = repo.get_readme().decoded_content.decode("utf-8", errors="replace")
+                        time.sleep(sleep)
+                    except Exception as exc:
+                        print(f"   ⚠️ 读 README 失败: {exc}")
+                        continue
+                    for full_name in _iter_readme_repos(readme):
+                        if len(rows) >= max_repos or awesome_lookups >= 40:
+                            break
+                        if full_name in known or _topic_repo_name_skipped(full_name):
+                            continue
+                        awesome_lookups += 1
+                        listed = _fetch(full_name)
+                        if listed is None:
+                            continue
+                        if listed.fork or listed.archived:
+                            continue
+                        if not _topic_repo_language_ok(listed.language or "", language):
+                            continue
+                        if int(listed.stargazers_count or 0) < min_stars:
+                            continue
+                        topics = _topic_repo_topics(listed)
+                        time.sleep(sleep)
+                        if _topic_repo_content_skipped(full_name, topics):
+                            continue
+                        if not _topic_tags_match(topics, tags, require_two):
+                            continue
+                        _keep(_topic_repo_row(listed, "awesome", topic, language, seed_hash, topics))
+            except GithubException as exc:
+                print(f"⚠️ 清单搜索失败: {getattr(exc, 'status', exc)}")
+
+    print(f"\n💾 仓库名单 -> {TOPIC_REPOS_FILE}")
+    print(f"✨ 共 {len(rows)} 个，本轮新增 {added} 个")
+    return {
+        "success": bool(rows),
+        "skipped": False,
+        "count": len(rows),
+        "added": added,
+        "repos_file": TOPIC_REPOS_FILE,
+        "repos": [row.get("full_name") for row in rows],
+        "error": "" if rows else "没有收集到仓库",
+    }
+
+
 def run_node_summary(
     topic: str | None = None,
     language: str | None = None,
@@ -5358,12 +8618,4 @@ def run_node_summary(
         "topic": topic,
         "language": language,
     }
-
-
-try:
-    from .node_10 import run_node_10
-    from .node_11 import run_node_11
-except ImportError:  # 以脚本方式加载 nodes.py 时的回退
-    from node_10 import run_node_10
-    from node_11 import run_node_11
 

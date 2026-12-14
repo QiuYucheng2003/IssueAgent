@@ -1,0 +1,12 @@
+{
+  "topic": "ThreadLocal misuse in Java thread pools",
+  "language": "Java",
+  "consequence_patterns": "泄漏、状态串扰、生命周期问题、错误清理等",
+  "misuse_signal_examples": "未 remove、归还线程池前未 clear、池线程上上下文被错误捕获等",
+  "self_check_narrative": "某处错误使用了相关机制 → 造成泄漏/串扰/生命周期故障",
+  "mention_noise_terms": "ThreadLocal / cleanup / pool / async",
+  "no_deprecation_example": "因 JDK 限制、虚拟线程、维护成本而弃用某组件，文中仅回顾其曾依赖 ThreadLocal 清理，但并未以一个具体误用缺陷的复现与修复为主线。",
+  "no_spurious_example": "正文主问题是别的现象（如 session 未关闭 warning、DB 连接池告警、负载下偶发日志），仅因某 commit/注释提到 threadlocal/async 就猜测相关，但没有给出 ThreadLocal 误用的根因、代码路径或可分析的错误清理说明。",
+  "no_omnibus_example": "如某版本 Backported Issues / changelog 长列表中仅有一条 InheritableThreadLocal leak 链接，或 P1 打包修复里 ThreadLocal 清理只是多项之一，全文不以该误用缺陷为主叙事。",
+  "no_correct_adoption_example": "如为修复无关竞态而新引入 ThreadLocal 并在 cleanUp 中正确 remove，或为 async handler 新建独立 scope 并在 finally 中正确 restore，属于正确实现而非误用缺陷修复。"
+}

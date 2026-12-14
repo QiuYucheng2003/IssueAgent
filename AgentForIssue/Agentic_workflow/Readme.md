@@ -1,6 +1,8 @@
 # Agentic Workflow — 科研漏洞挖掘智能体
 
-给定一个缺陷主题（如 *ThreadLocal misuse in Java thread pools*），本智能体从 GitHub 历史案例中提炼可复用的误用模式，再据此搜索并验证潜在零日误用。换课题只需改 `config.yaml` 里的 `defaults.topic` / `defaults.language`。
+接手这个项目先看 [接手说明.md](接手说明.md)。下面是早期说明，节点 9 现在必须先跑节点 11，菜单 1 的完整流程还没接上这一步。
+
+给定一个缺陷主题（如 *ThreadLocal misuse in Java thread pools*），本智能体从 GitHub 历史案例中提炼可复用的误用模式，再据此搜索并验证潜在零日误用。换课题改 `config.yaml` 里的 `defaults.topic`、`defaults.language` 和 `defaults.results_dir`。结果写到课题目录，不写在这个代码目录里。
 
 技术栈：LangGraph + LLM + GitHub API。
 
@@ -28,9 +30,6 @@ Node 7  按规则做 Code Search
 Node 8  下载候选源码
    ↓
 Node 9  LLM 代码审计，确认/排除误用
-
-Node 10（单独）  Node 6 规则 → 生成 tool/checkers（SootUp）
-Node 11（单独）  对单个 .java 或 Java 工程跑已生成的检测器
 ```
 
 | 节点 | 做什么 | 产出 |
@@ -45,8 +44,6 @@ Node 11（单独）  对单个 .java 或 Java 工程跑已生成的检测器
 | 7 | 按模式搜 GitHub 代码 | `node_7_mode{N}_candidates.jsonl` |
 | 8 | 下载候选源码 | `node_8_source_code/` |
 | 9 | 对候选做代码级确认 | `node_9_verified.jsonl` |
-| 10 | 按规则生成 SootUp 检测器（单独跑） | `tool/src/main/java/tool/checkers/` |
-| 11 | 对单个 `.java` 或 Java 工程跑检测器（单独跑） | `tool/findings.json` |
 
 ---
 
@@ -176,5 +173,8 @@ Agentic_workflow/
 | GitHub 限流 | 使用有额度的 Token，适当增大 `workflow.node_2.sleep` |
 | Node 6 模式偏少 | 先多跑几轮节点 2，把案例库攒厚再提炼 |
 | 只想补源码 | 主菜单选「单独运行」→ 节点 3 |
-| 只想对单个 Java 文件跑检测器 | 先跑节点 10 生成 checkers；`node_11.target` 填 `.java`，菜单选 11 |
-| 扫描整个 Maven 工程/模块 | `node_11.target` 填工程根目录或 `.jar`（`mode: auto` 即可），菜单选 11。当前仍是过程内 checker，对工程内每个方法各跑一遍 |
+
+
+
+node11的功能：
+它对 node 7 的每一行 去扫 node 8 下好的文件夹，按规则里的符号记账，不判漏不漏、不跑程序。

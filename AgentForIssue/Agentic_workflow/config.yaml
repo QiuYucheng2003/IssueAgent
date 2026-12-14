@@ -4,18 +4,24 @@
 # ============================================================
 
 llm:
-  model: "deepseek-v4-pro"
-  model_fallback: "deepseek-v4-pro"
+  model: "deepseek-v4-flash"
+  model_fallback: "deepseek-v4-flash"
+  # 走中转站时，把地址写进 config.local.yaml，不要改这里的钥匙。
   base_url: "https://api.deepseek.com/v1"
-  api_key: "DEEPSEEK_API_KEY"
+  # 留空。真钥匙放环境变量 DEEPSEEK_API_KEY，或同目录 config.local.yaml。
+  api_key: ""
   max_tokens: 16000
   temperature: 0.7
   # 各节点专用 LLM 参数
   search_max_tokens: 4000          # 搜索相关的 LLM 调用
 
 github:
-  token: "GITHUB_TOKEN"
+  # 留空。真 token 放环境变量 GITHUB_TOKEN，或同目录 config.local.yaml。
+  token: ""
   api_base: "https://api.github.com"
+  # 本机代理。空字符串 = 不覆盖，沿用环境变量 / 系统代理。
+  # 需要固定端口时写进 config.local.yaml，例如 http://127.0.0.1:7897
+  proxy: ""
   # GitHub API 请求超时（秒）
   request_timeout: 15
   # GitHub API 速率限制等待（秒）
@@ -24,15 +30,17 @@ github:
   pr_timeout: 300
 
 defaults:
-  language: "Java"
-  topic: "JNI local/global reference leak in native methods"
+  language: "Python"
+  topic: "Embodied AI state contamination across episode, task, env, and robot"
+  # 课题结果目录，相对项目根目录。代码仍在 Agentic_workflow。
+  # 换课题就换一个新目录名。不要写回 JNI_Topic、Agent_Topic、Embodied。
+  results_dir: "results"
   # 默认 HTTP 请求超时（秒）
   http_timeout: 10
 
 workflow:
   # 主路径：Keyword_Node → Profile_Node → Issue_Node → IssueCode_Node → Commit_Node
-  #           → Fact_Node → Rule_Node → Search_Node → CandidateCode_Node → Verify_Node → Summary_Node
-  # Checker_Node / Detect_Node 根据规则生成并跑 tool/ 检测器，单独运行，不插入上述路径。
+  #           → Fact_Node → Rule_Node → Search_Node → CandidateCode_Node → Verify_Node
 
   # ---------- Keyword_Node：关键词泛化 ----------
   # 根据 topic 用 LLM 生成 GitHub 搜索关键词，写入 node_0_keywords.txt
@@ -78,8 +86,30 @@ workflow:
     # 送入 LLM 的 commit message 截断长度
     message_max_chars: 4000
 
+  # ---------- Commit_Search_Node：直接搜索 commit（并行于 Issue 通道）----------
+  # 按关键词搜 GitHub commits，LLM YES 后追加写入 node_4_commits_search.jsonl（不覆盖）
+  # 源码仍落盘 node_4_source_code/{sha}/。跑完后按 sha 重算 node_4_commits_final.jsonl。
+  node_4_search:
+    # 每个关键词本轮目标 YES 入库条数；凑满后换下一词
+    # 2026-11-11：为补全局引用样本，由 1 改为 5。见 record_update.md
+    commits_per_query: 5
+    # 每个关键词最多送给 LLM 的「新候选」数（库中已有 sha 不计入）
+    max_llm_candidates_per_query: 50
+    # 每次 GitHub/LLM 调用后的休眠秒数
+    sleep: 1.0
+    # 是否将完整 diff 存为 patch.diff
+    save_patch: true
+    # 送入 LLM 的 commit message 截断长度
+    message_max_chars: 4000
+
+  # ---------- Merge_Commit_Node：两路 commit 库按 sha 并集 ----------
+  # 读 node_4_commits.jsonl + node_4_commits_search.jsonl
+  # 整文件重写 node_4_commits_final.jsonl（Issue 通道优先）
+  node_14: {}
+
   # ---------- Fact_Node / Rule_Node：case facts 与规则合成 ----------
-  # Fact_Node：Issue + 提交双证据生成 case facts（node_5_case_facts.jsonl）
+  # Fact_Node：读 node_4_commits_final.jsonl 生成 case facts（node_5_case_facts.jsonl）
+  # 搜索通道可以没有 Issue；规则合成仍走 Rule_Node
   # Rule_Node：从已有 case facts 合成规则（node_6_rules.json）；参数与 Fact_Node 共用
   node_5:
     # 【未接线】旧 Issue-only Map-Reduce 预留，现行 Fact_Node 逐条抽 fact，不读这三项
@@ -106,28 +136,47 @@ workflow:
 
   # ---------- Search_Node：按模式零日 Code Search ----------
   # 读 node_6_rules.json（可用 rules_file 改回旧文件）。
-  # 每个 misuse pattern 内：每条 query（seeds + LLM 扩写）本轮最多 +1 条；
+  # 每个 misuse pattern 内：每条 query（seeds + LLM 扩写）本轮最多留 hits_per_query 条；
   # 该模式全部 query 用完后进入下一模式。
   # 追加写入 node_7_mode{N}_candidates.jsonl（可重跑加深）。
   #
   # 过滤设计原则：路径/仓名噪声跨课题通用；课题锚点/假亲缘/定义站由 Search_Node
   # 根据 defaults.topic + language + node_6_rules.json 自动生成（node_7_topic_filters.json）。
-  # 换课题只需改 defaults.topic / defaults.language，不要在此写死 API 名。
+  # 换课题改 defaults.topic；Issue 等节点仍用 defaults.language。
+  # Node 7 搜哪些语言：只改下面 search_languages，不要改 defaults.language。
   node_7:
     rules_file: node_6_rules.json
     candidates_stem: node_7
+    # 完整流程默认 best_match。菜单 2→7 可选 Android 定向。
+    search_scope: best_match
+    # Node 7 专用搜索语言（不影响全局 defaults.language）。
+    # 空列表 = 只用 defaults.language。换课题只改上面的 language。
+    # 要同时搜多种语言时再填写，例如 JNI 时期的 [Java, C, C++]。
+    search_languages: []
     # 每个模式最多使用的 query 条数（seeds + LLM 扩写去重后截断）
     max_queries: 20
     # LLM 在 seeds 之外最多扩写的 query 条数（0 = 只用 seeds，不调 LLM）；扩写也各计 1 条配额
     llm_expand_queries: 5
-    # 单条 query 为找到「本轮第 1 条新候选」最多扫描的搜索结果数；找不到则换下一条 query
+    # 单条 query 本轮最多留下的新候选数。搜满后换下一条 query。1 = 原来的行为
+    hits_per_query: 3
+    # 单条 query 最多扫描的搜索结果数；扫满仍不够 hits_per_query 就换下一条 query
     max_per_query: 100
     # 截取代码片段时，命中行上下各保留的上下文行数
     context_lines: 45
     # 每次成功保留候选 / API 调用后的休眠秒数
     sleep: 0.8
     # 仓库 stars 下限；低于则跳过（0 = 关闭）
-    min_stars: 50
+    min_stars: 1
+    # 结果目录有 topic_repos.jsonl 时，只搜这份名单，写入 node_7_repo_modeN。
+    # 每种模式每一轮只再收 repo_hits_per_round 个新文件，然后停。
+    # 已经留下文件的仓库跳过，下次运行接着往后扫。
+    # 这一轮最多新扫 repo_max_repos 个仓库。
+    # 代码搜索大约每分钟 10 次，所以每次查询间隔 repo_search_sleep 秒。
+    repo_candidates_stem: node_7_repo
+    repo_hits_per_round: 5 # 每轮最多新扫 repo_max_repos 个仓库。
+    repo_max_repos: 20 # 每轮最多新扫 repo_max_repos 个仓库。
+    repo_max_per_query: 15 # 每轮最多新扫 repo_max_per_query 个仓库。
+    repo_search_sleep: 6 # 每次查询间隔 repo_search_sleep 秒。
 
     # ---- 路径/仓名噪声（跨课题通用；默认不含 showcase/）----
     path_exclude_substrings:
@@ -158,52 +207,254 @@ workflow:
       - "sourcecode"
       - "jdk"
 
-  # ---------- CandidateCode_Node：候选源码下载 ----------
-  # 读 node_7_mode*_candidates.jsonl，下载到
-  # node_8_source_code/node_7_mode{N}_candidates/{行号}/
-  node_8:
-    # 每次下载请求后的休眠秒数
-    sleep: 0.8
+    # Android 应用定向：query 加 path:app/src/main/cpp|jni，写入 node_7_android_modeN。
+    # 菜单 2→7/8 选 1=原来的 / 2=Android。
+    # 菜单 2→11/9 再多一个 3=本地 JDK。选 2 时：
+    # 8 下 node_7_android；11 写 node_11_android_modeN；9 写 node_9_android_*。
+    android_app:
+      candidates_stem: node_7_android
+      min_stars: 10
+      search_languages:
+        - C
+        - "C++"
+      max_queries: 24
+      llm_expand_queries: 2
+      query_path_qualifiers:
+        - app/src/main/cpp
+        - app/src/main/jni
+      path_include_substrings:
+        - app/src/main/cpp
+        - app/src/main/jni
+      repo_exclude_substrings:
+        - ndk-samples
+        - aosp
 
-  # ---------- Verify_Node：本地源码验证（读 node_8_source_code，LLM 确认误用）----------
+    # 本地 JDK 源码：不走 GitHub 搜索、不下载。菜单 2→11 选 3 时按 source_root 建候选，
+    # 再写 node_11_jdk_modeN；菜单 2→9 选 3 写 node_9_jdk_*。换版本只改 source_root。
+    # include_globs 同时覆盖 JDK 8（jdk/src/**/native）和 JDK 11+（src/**/native）。
+    jdk_local:
+      candidates_stem: node_7_jdk21
+      # 本机 JDK 源码根目录。不用本地 JDK 就留空。有路径时写进 config.local.yaml。
+      source_root: ""
+      include_globs:
+        - "jdk/src/**/native/**/*.c"
+        - "jdk/src/**/native/**/*.cpp"
+        - "jdk/src/**/native/**/*.cc"
+        - "src/**/native/**/*.c"
+        - "src/**/native/**/*.cpp"
+        - "src/**/native/**/*.cc"
+      exclude_dir_names:
+        - hotspot
+        - test
+        - tests
+
+  # ---------- CandidateCode_Node：候选源码下载 ----------
+  # 菜单 2→8 可选原来的 node_7_modeN 或 Android 的 node_7_android_modeN。
+  # 读对应 jsonl，下载到
+  # node_8_source_code/{stem}_mode{N}_candidates/{行号}/{仓库相对路径}
+  # 先下命中文件，再按文件语言补仓库内依赖闭包（include / 同包 / 相对导入 / 同名兄弟）。
+  # Java 命中还会按目录对偶找同名 C/C++（src/main/java↔jni|cpp|c|native，
+  # share/classes↔share/native）：只下一层子目录里的同名文件，不整仓 glob。
+  # 不下整个仓库，也不下系统头；用 max_dep_files / max_dep_depth 做安全阀。
+  node_8:
+    # 每次成功下载后的休眠秒数
+    sleep: 0.15
+    # 每个候选最多新下载的邻近依赖数（已在磁盘上的不算）
+    max_dep_files: 40
+    # 同一候选最多续几轮。1 = 触顶就停，避免 C++ 工程把 Node 8 拖死
+    max_dep_rounds: 1
+    # 依赖追问深度：只从命中文件往外扩 2 层
+    max_dep_depth: 2
+    # true：命中文件还在、但 jsonl 标记未完成时，继续补依赖
+    force_native_fetch: false
+    # true：行目录里已有命中文件就整行跳过（重启最快；Node 11 主要吃命中文件）
+    skip_if_hit_exists: true
+
+  # ---------- Verify_Node：读 Node 11 切片，LLM 确认误用（不再送整份文件）----------
+  # 菜单 2→9 选 1 写 node_9_verified.jsonl；选 2 写 node_9_android_verified.jsonl；
+  # 选 3 写 node_9_jdk_verified.jsonl。三种结果互不覆盖。
+  # 先跑对应范围的菜单 11。缺 extract jsonl 会直接失败，不退回整文件。
   # max_candidates: 0 = 验证全部候选；>0 = 只取前 N 条
-  # max_code_chars: 0 = 不截断，送完整源码；>0 = 仅截取前 N 字符
+  # max_code_chars: 0 = 切片包不截断；>0 = 切片包最多 N 字符
   node_9:
     max_candidates: 0
     sleep: 2.0
     max_code_chars: 0
+    # true：不清空当前范围的 jsonl，已完成的 (候选文件+行号) 跳过，接着往下验
+    # 想从头跑：改 false，或删掉对应 verified jsonl
+    # 报告会整份重写：顶部「本次新增」+ 标题带验证时间，例如 ### 22. osfans/trime (2026-09-21 15:17) 本次新增
+    resume: true
 
-  # ---------- Summary_Node：读 Keyword_Node–Verify_Node 产物，写出 node_summary.md ----------
-  # 完整流程在 Verify_Node 之后自动跑；也可在 main 菜单选 12 单独跑。
-  node_summary:
-    temperature: 0.2
+  # ---------- Critic_Node：只复核 Node 9 已确认的误用 ----------
+  # 菜单 2→15。不改 Node 9 的 jsonl / 报告。
+  # 选 1 写 node_15_review.jsonl；选 2 写 node_15_android_review.jsonl；
+  # 选 3 写 node_15_jdk_review.jsonl。
+  # 第二个模型把根因拆成步骤，步骤原文对不上切片就从确认里拿掉。
+  # 第 2 轮写 node_15_*_review_round2.jsonl，不覆盖第 1 轮。局部引用和作用域加严，全局引用仍用第 1 轮标准。
+  # resume: true 时，已核对过的 (候选文件+行号) 跳过；解析失败和调用失败会重试。
+  node_15:
+    sleep: 1.0
+    resume: true
+    max_tokens: 2500
+
+  # ---------- Gate_Node：读 Node 11 切片，按创建点留下或丢掉 ----------
+  # 菜单 2→16。不调模型，不改 Node 9 / Node 11。
+  # 18 条已确认修复在 node_16_gold.json。出现在切片里的不许丢掉。
+  node_16: {}
+
+  # ---------- Dataset_Node：从 node_4_commits_final.jsonl 筛 commit ----------
+  # 菜单 2→17。先写 node_17_data.jsonl，再写 node_17_useful_data.jsonl。
+  # sample_extensions 留空：同一 topic 读 node_17_sample_extensions.json，没有则问一次模型。
+  # 写了扩展名就直接用，不再问模型。不读 defaults.language。
+  node_17:
+    sample_extensions: []
+
+  # ---------- Dataset_Node：逐条判定补丁是否贴近 topic ----------
+  # 菜单 2→18。读 node_17_useful_data.jsonl。
+  # 样本语言 diff 整段送模型，不截断。没有补丁不调模型，直接记丢。
+  # 判过的 sha 写在 node_18_judgments.jsonl，同一 topic 再跑沿用。
+  # 贴近 topic 的写入 node_18_kept.jsonl。不改 Node 17 的文件。
+  node_18:
     max_tokens: 8000
+    timeout: 180
 
-  # ---------- Checker_Node：按规则生成 SootUp 检测器（单独跑，不插入 Search–Verify）----------
-  # 读 node_6_rules.json，覆盖写入仓库根目录 tool/src/main/java/tool/checkers/
-  # harness（Runner / JimpleUtil / Checker）手写，本节点不改。
-  # 写出后 mvn compile；失败则把报错回喂 LLM，最多 max_repair_rounds 轮。
+  # ---------- Dataset_Node：按改动块再切一刀 ----------
+  # 菜单 2→19。读 node_18_kept.jsonl。一块是 diff 里的一个 @@ 段，不按行拆。
+  # 整块与 topic 无关就丢。块里在修 topic，哪怕还夹着别的问题，整块留。
+  # 判过的块写在 node_19_judgments.jsonl，同一 topic 再跑沿用。
+  # 至少留下一块的写入 node_19_kept.jsonl，附上 filtered_diff。不改 Node 18 的文件。
+  node_19:
+    max_tokens: 8000
+    timeout: 180
+
+  # ---------- Dataset_Node：补 Node 19 留下的文件用到的头文件 ----------
+  # 菜单 2→20。读 node_19_kept.jsonl 的 filtered_diff。
+  # 每个 sha 拉一次提交文件清单。系统头文件和第三方目录不下。
+  # 直接 include 下一层；定义了种子文件用过的宏或类，再跟一层，并补同名实现。
+  # 下到 node_4_source_code/{sha}/。已有的跳过。结果写 node_20_report.jsonl。不改 Node 19。
+  node_20:
+    sleep: 0.25
+    timeout: 30
+    max_depth: 2
+    max_files: 80
+
+  # ---------- Dataset_Node：从留下的改动块抽出正例和反例 ----------
+  # 菜单 2→21。读 node_19_kept.jsonl。一条样本是一个函数。
+  # 正例是改后全文。反例把该文件的完整 patch.diff 退回后再切。不调模型。
+  node_21:
+    large_function_lines: 400
+
+  # ---------- Dataset_Node：把函数对收成一处一处的误用 ----------
+  # 菜单 2→22。读 node_21_pairs.jsonl。默认一个函数一处。
+  # 只有同一次引用把多个函数连起来才合并。不调模型，不画图。
+  node_22:
+    create_apis:
+      - NewLocalRef
+      - NewGlobalRef
+      - NewWeakGlobalRef
+    release_apis:
+      - DeleteLocalRef
+      - DeleteGlobalRef
+      - DeleteWeakGlobalRef
+    other_apis:
+      - PushLocalFrame
+      - PopLocalFrame
+      - EnsureLocalCapacity
+    skip_names:
+      - env
+      - jenv
+      - jEnv
+
+  # ---------- Dataset_Node：按一处误用画改前、改后两张图 ----------
+  # 菜单 2→23。读 node_22_groups.jsonl。敏感 API 用 node_22 的名单。
+  # 过宽的调用连接先拆开。不调模型，不改 Node 22。
+  node_23:
+    max_paths: 32
+    max_path_nodes: 40
+
+  # ---------- Dataset_Node：筛出能说明误用的图 ----------
+  # 菜单 2→24。读 node_23_graphs.jsonl。
+  # 改前或改后的路径上，有一次被改过的敏感调用，整对留下。不重画图，不调模型。
+  node_24: {}
+
+  # ---------- Dataset_Node：逐对图写事实 ----------
+  # 菜单 2→25。读 node_24_samples.jsonl。一次一对，写完就落盘。
+  # 已有可用事实下次跳过。失败的下次重试。不归类，不改 Node 24。
+  node_25:
+    case_fact_max_tokens: 8000
+    case_fact_retries: 4
+    timeout: 180
+    retry_sleep_seconds: 2
+
+  # ---------- Dataset_Node：把事实收成训练类 ----------
+  # 菜单 2→26。读 node_25_case_facts.jsonl。
+  # 程序按敏感 API 增减做签名。模型只提议合并和起名。
+  # 方向相反或 API 集合不同的合并会退回。不满 min_training_count 的类不训练。
+  # 不改 Node 25，不写搜索规则。
+  node_26:
+    max_tokens: 8000
+    retries: 4
+    timeout: 180
+    retry_sleep_seconds: 2
+    min_training_count: 10
+
+  # ---------- Dataset_Node：做成训练图 ----------
+  # 菜单 2→27。读 node_24 的图。
+  # pattern_id 为空时收全部样本，文件名用 topic。两边图一样的丢掉。
+  # 填了 pattern_id 才只收那一类，并对照这一类的增减。hold 不训练。
+  # output_id 为空时，文件名用 topic 或这一类的 pattern_id。
+  # 不调模型，不改 Node 24 和 Node 26。
+  node_27:
+    pattern_id: ""
+    output_id: ""
+    baseline_min_ratio: 0.8
+    split_repository_share: 0.2
+
+  # ---------- Dataset_Node：训练 GCN ----------
+  # 菜单 2→28。只读 Node 27 里同一份训练图。按仓库整仓分折。
+  # pattern_id、output_id 与节点 27 保持一致。都为空时训练 topic。
+  # 权重文件名是 node_28_mode1_topic.pt。正类是仍有误用。不改 Node 27。
+  node_28:
+    pattern_id: ""
+    output_id: ""
+    folds: 5
+    val_ratio: 0.2
+    hidden: 32
+    dropout: 0.0
+    lr: 0.001
+    batch_size: 16
+    max_epochs: 100
+    patience: 10
+    seed: 0
+
+  # ---------- Dataset_Node：给 Node 11 切片打分 ----------
+  # 菜单 2→29。敏感调用读 node_6_rules.json。
+  # 只用 node_28_mode1_topic.pt。没有这份权重就停，不用别的类顶上。
+  # 不删候选，不改 Node 9 / Node 11。
+  node_29: {}
+
+  # ---------- Repo_Node：用种子 issue 的仓库和 topic 标签收集仓库 ----------
+  # 菜单 2→10。种子链接写在结果目录的 topic_seed_issues.txt。
+  # 标签宽不宽看 GitHub 仓库数，到 broad_topic_cap 就太宽。教程、书、示例不收。
+  # 写出 topic_repos.jsonl。凑满后同一课题再跑会复用。Node 7 还不读这份名单。
   node_10:
-    rules_file: node_6_rules.json
-    max_repair_rounds: 3
-    temperature: 0.0
-    max_tokens: 16000
-    # true：即使规则哈希未变、上次也全部生成成功，仍重新生成
-    force: false
+    max_repos: 80       # 最多收集40个仓库
+    min_stars: 50      # 最少需要100个star
+    min_topic_repos: 2  # 最少需要2个topic
+    max_topics: 3       # 最多收集3个topic
+    per_query: 50       # 每次查询50个仓库
+    max_awesome_lists: 3 # 最多收集3个awesome列表
+    broad_topic_cap: 1000 # 最多收集1000个topic
+    sleep: 2.0          # 每次查询间隔2秒
 
-  # ---------- Detect_Node：跑已生成的检测器（单独跑，不插入主路径，不调 LLM）----------
-  # mode: auto | file | project
-  #   file    — 单个 .java（缺依赖时 stub + javac）
-  #   project — Maven 工程目录 / target/classes / .jar / Jar/{owner}/{repo}/（目录里多个 jar 会全部加入 classpath）
-  #   auto    — .java 走 file，目录/.jar 走 project
-  # 候选仓库打 jar：python Agentic_workflow/fetch_candidate_jars.py
-  # 也可改 tool/detect.py 顶部的 TARGET，然后 python tool/detect.py
+  # ---------- Extract_Node：对 node 8 目录按规则做静态抽取（单独跑，不插入 0→9，不调 LLM）----------
+  # 菜单 2→11 选 1 写 node_11_modeN；选 2 写 node_11_android_modeN；
+  # 选 3 先索引 jdk_local.source_root，再写 node_11_jdk_modeN。JDK 只扫命中文件和同目录头文件。
+  # 读对应 candidates jsonl + local_source_dir + node_6_rules.json
+  # hit_hints 含函数原文 / creates / cleanup_here / cleanup_else，给后续 Node 9 切片用
   node_11:
-    mode: auto
-    target: "/Users/qiuyucheng/Documents/AgentForIssue/Agentic_workflow/Jar/jdereg/java-util/java-util-4.110.0.jar"
-    output: findings.json
-    # 0 表示按模式默认：file=600s，project=1800s
-    timeout_seconds: 0
+    max_body_chars: 32000
+    max_cleanup_else: 40
 
 # 语言与文件扩展名映射
 language_extensions:
